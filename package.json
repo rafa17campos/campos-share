@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.3.0",
-    "@vercel/blob": "^2.8.0",
+    "@vercel/blob": "^3.0.1",
     "jose": "^6.2.12",
     "marked": "^18.0.13",
     "next": "^16.4.5",
