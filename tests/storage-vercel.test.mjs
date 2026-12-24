@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
-import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 
 process.env.SHARE_COOKIE_SECRET = 'cookie-secret-test-abc123';
 process.env.SHARE_BASE_URL = 'https://share.example.invalid';
@@ -103,35 +102,25 @@ async function fakeBlob() {
   const local = `http://127.0.0.1:${server.address().port}`;
 
   /** Sends every request to the local server, telling it which host it was meant for. */
-  class Redirect extends Agent {
-    dispatch(opts, handler) {
-      const host = new URL(opts.origin).host;
-      const headers = Array.isArray(opts.headers)
-        ? [...opts.headers, 'x-orig-host', host]
-        : { ...(opts.headers ?? {}), 'x-orig-host': host };
-      return super.dispatch({ ...opts, origin: local, headers }, handler);
-    }
-  }
-  const dispatcher = new Redirect();
-  const close = async () => {
-    await dispatcher.close();
-    await new Promise((resolve) => server.close(resolve));
+  const redirect = (input, init) => {
+    const url = new URL(input);
+    const headers = new Headers(init?.headers);
+    headers.set('x-orig-host', url.host);
+    return realFetch(`${local}${url.pathname}${url.search}`, { ...init, headers });
   };
-  return { dispatcher, blobs, counts, close };
+  const close = () => new Promise((resolve) => server.close(resolve).closeAllConnections());
+  return { redirect, blobs, counts, close };
 }
 
-let previous;
+const realFetch = globalThis.fetch;
 let current;
 async function useFakeBlob() {
   current = await fakeBlob();
-  setGlobalDispatcher(current.dispatcher);
+  globalThis.fetch = current.redirect;
   return current;
 }
-test.beforeEach(() => {
-  previous = getGlobalDispatcher();
-});
 test.afterEach(async () => {
-  setGlobalDispatcher(previous);
+  globalThis.fetch = realFetch;
   await current?.close();
   current = undefined;
 });
