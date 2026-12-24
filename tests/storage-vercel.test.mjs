@@ -9,12 +9,14 @@ process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 process.env.VERCEL_BLOB_API_URL = 'https://blob-api.test/api/blob';
 process.env.VERCEL_BLOB_RETRIES = '0';
 
-import { VercelBlobStorage, MetaConflictError } from '../lib/storage.ts';
-import { appendAssets } from '../lib/shares.ts';
+import { AssetConflictError, VercelBlobStorage, MetaConflictError } from '../lib/storage.ts';
+import { appendAssets, createShare } from '../lib/shares.ts';
 import { PAGE_DB_ASSET_NAME, listDocuments, writeDocument, deleteDocument } from '../lib/pageDb.ts';
 
 const STORE = 'store123';
 const TOKEN = `vercel_blob_rw_${STORE}_secret`;
+/** What the fake Blob should get wrong next. */
+const faults = { loseNextPutAnswer: false };
 
 /**
  * Enough of Vercel Blob to run VercelBlobStorage against: the API (head, put with ifMatch and
@@ -57,6 +59,16 @@ async function fakeBlob() {
         etag: blob.etag,
       });
     }
+    if (host === 'blob-api.test' && req.method === 'POST' && url.pathname.endsWith('/delete')) {
+      const { urls } = JSON.parse(body);
+      const ifMatch = req.headers['x-if-match'];
+      for (const target of urls) {
+        const name = target.replace(/^https:\/\/[^/]+\//, '');
+        if (ifMatch && blobs.get(name)?.etag !== ifMatch) return json(res, 412, { error: { code: 'precondition_failed', message: 'ETag mismatch' } });
+        blobs.delete(name);
+      }
+      return json(res, 200, {});
+    }
     if (host === 'blob-api.test' && req.method === 'PUT') {
       counts.put++;
       const pathname = url.searchParams.get('pathname');
@@ -71,6 +83,10 @@ async function fakeBlob() {
       }
       const blob = { data: body, contentType: req.headers['x-content-type'] || 'application/octet-stream', etag: etagOf(body) };
       blobs.set(pathname, blob);
+      if (faults.loseNextPutAnswer) {
+        faults.loseNextPutAnswer = false;
+        return json(res, 400, { error: { code: 'bad_request', message: 'This blob already exists' } });
+      }
       return json(res, 200, { url: '', downloadUrl: '', pathname, contentType: blob.contentType, contentDisposition: '', etag: blob.etag });
     }
     if (host === `${STORE}.private.blob.vercel-storage.com` && req.method === 'GET') {
@@ -192,4 +208,53 @@ test('assets are downloaded uncompressed, so their size and ETag are the blob\'s
   const read = await storage.getAsset('docs', 'nota.md');
   assert.equal(read.size, Buffer.byteLength(body), 'Content-Length is the real size');
   assert.equal(await new Response(read.stream).text(), body);
+});
+
+test('a create-only save refuses a slug that has a record, and recognises its own after a retry', async () => {
+  await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  const meta = { slug: 'uno', title: 'primero', lang: 'es', createdAt: '2026-12-24T00:00:00.000Z', kind: 'uploaded', assets: [] };
+  await storage.saveMeta('uno', meta, { ifAbsent: true });
+  await assert.rejects(storage.saveMeta('uno', { ...meta, title: 'segundo' }, { ifAbsent: true }), MetaConflictError);
+  assert.equal((await storage.getMeta('uno')).title, 'primero');
+
+  // The SDK retries: the first attempt was stored, its answer got lost, the second one says "exists".
+  faults.loseNextPutAnswer = true;
+  await storage.saveMeta('dos', { ...meta, slug: 'dos' }, { ifAbsent: true });
+  assert.equal((await storage.getMeta('dos')).title, 'primero');
+});
+
+test('a create-only file whose answer got lost is stored, not refused; another one is refused', async () => {
+  await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  faults.loseNextPutAnswer = true;
+  const { etag, size } = await storage.putAsset('docs', 'a.txt', 'uno', 'text/plain', { ifAbsent: true });
+  assert.equal(size, 3);
+  assert.equal(etag, (await storage.headAsset('docs', 'a.txt')).etag);
+  await assert.rejects(storage.putAsset('docs', 'a.txt', 'dos', 'text/plain', { ifAbsent: true }), AssetConflictError);
+});
+
+test('a page whose answer got lost is published, over a leftover one too', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  await storage.putAsset('pagina', '__page.html', 'resto', 'text/html');
+  const { putAsset } = storage;
+  storage.putAsset = async (...args) => {
+    await putAsset.apply(storage, args);
+    storage.putAsset = putAsset;
+    return putAsset.apply(storage, args); // what the SDK's retry does: the ETag is no longer the leftover's
+  };
+  assert.ok((await createShare(storage, 'pagina', { title: 'T', lang: 'es', kind: 'uploaded', html: '<p>nueva</p>' })).created);
+  assert.equal(String(fake.blobs.get('pagina/__page.html').data), '<p>nueva</p>');
+});
+
+test('a file is deleted only while it is the one that was stored', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  const { etag } = await storage.putAsset('docs', 'a.txt', 'uno', 'text/plain');
+  await storage.putAsset('docs', 'a.txt', 'dos', 'text/plain');
+  await storage.deleteAssetAt('docs', 'a.txt', etag);
+  assert.equal(String(fake.blobs.get('docs/a.txt').data), 'dos');
+  await storage.deleteAssetAt('docs', 'a.txt', (await storage.headAsset('docs', 'a.txt')).etag);
+  assert.ok(!fake.blobs.has('docs/a.txt'));
 });

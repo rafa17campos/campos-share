@@ -11,6 +11,7 @@ import { SignJWT } from 'jose';
 import { MemoryStorage, setStorageForTesting } from '../lib/storage.ts';
 import { renderMarkdown, safeHref } from '../lib/text.ts';
 import { GET as handleViewShare } from '../app/[slug]/route.ts';
+import { DELETE as handleDeleteAsset } from '../app/api/shares/[slug]/assets/[...name]/route.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
 import { unlockLimiter } from '../lib/mcp/ratelimit.ts';
@@ -22,8 +23,18 @@ import {
   verifyCode,
   verifyRefreshToken,
 } from '../lib/oauth/tokens.ts';
-import { listShares } from '../lib/shares.ts';
-import { createShare } from '../lib/shares.ts';
+import {
+  appendAssets,
+  createShare,
+  isValidAssetName,
+  issueUploadUrls,
+  listShares,
+  replaceAssetContent,
+  replaceShare,
+  syncAssetFromStorage,
+  toShareDetail,
+} from '../lib/shares.ts';
+import { isValidContentType, servingOf } from '../lib/contentType.ts';
 
 const BASE = 'https://share.example.invalid';
 
@@ -209,4 +220,225 @@ test('the sandbox for untrusted content allows forms and modals, never its own o
   for (const never of ['allow-same-origin', 'allow-top-navigation', 'allow-popups-to-escape-sandbox']) {
     assert.ok(!flags.includes(never), never);
   }
+});
+
+/* ------------------------------------------------------------------------------------------ */
+/* Files that pretend to be something else, and two callers creating the same share             */
+/* ------------------------------------------------------------------------------------------ */
+
+const SANDBOX = 'sandbox allow-scripts allow-forms allow-modals';
+const LISTS = ['image/png, text/html', 'image/png,text/html', 'image/png;x=1, text/html', 'image/png;x="a, text/html;"', 'text/html,'];
+
+test('a content type that is not a single type is refused by every way of adding or changing a file', async () => {
+  for (const contentType of [...LISTS, 'png', 'image/', '/png', 'image/png\r\nx: y', `image/${'a'.repeat(300)}`]) {
+    const storage = new MemoryStorage();
+    await storage.putAsset('carpeta', 'a.png', 'x', 'image/png');
+    await storage.putAsset('carpeta', 'b.png', 'x', contentType);
+    const file = { name: 'b.png', contentType, sizeBytes: 1 };
+    const folder = { title: 'C', lang: 'es', kind: 'generated' };
+    assert.equal((await createShare(storage, 'carpeta', { ...folder, assets: [file] })).status, 400, contentType);
+    assert.ok((await createShare(storage, 'carpeta', { ...folder, assets: [{ name: 'a.png', contentType: 'image/png' }] })).created);
+    assert.equal((await issueUploadUrls(storage, 'carpeta', [file])).status, 400, contentType);
+    assert.equal((await appendAssets(storage, 'carpeta', [file])).status, 400, contentType);
+    assert.equal((await replaceShare(storage, 'carpeta', { ...folder, assets: [file] })).status, 400, contentType);
+    assert.equal((await replaceAssetContent(storage, 'carpeta', 'a.png', 'y', contentType)).status, 400, contentType);
+    assert.equal((await syncAssetFromStorage(storage, 'carpeta', 'a.png', { contentType })).status, 400, contentType);
+    assert.equal((await storage.getMeta('carpeta')).assets[0].contentType, 'image/png');
+  }
+  for (const good of ['text/plain; charset=utf-8', 'text/plain;charset="utf-8"', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'image/svg+xml']) {
+    assert.ok(isValidContentType(good), good);
+  }
+});
+
+test('a record that already holds such a type is served as a sandboxed download', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  await seed(storage, 'vieja', LISTS.map((type, i) => [`${i}.png`, '<script>1</script>', type]));
+  for (const i of LISTS.keys()) {
+    const res = await handleStreamAsset(new Request(`${BASE}/vieja/${i}.png`), { params: Promise.resolve({ slug: 'vieja', filename: [`${i}.png`] }) });
+    assert.equal(res.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(res.headers.get('content-security-policy'), SANDBOX);
+  }
+});
+
+test('only types known to be harmless are served outside the sandbox', () => {
+  for (const type of ['image/png', 'IMAGE/JPEG', 'application/pdf', 'audio/mpeg', 'video/mp4; codecs=avc1']) {
+    assert.equal(servingOf(type).sandboxed, false, type);
+  }
+  for (const type of ['text/html', 'image/svg+xml', 'application/xslt+xml', 'video/x+xml', 'text/plain', 'application/unheard-of', 'multipart/x-mixed-replace']) {
+    assert.equal(servingOf(type).sandboxed, true, type);
+  }
+});
+
+test('a file name cannot climb out of its share or be cut short once it is in a URL', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  for (const name of ['%2E%2E/otra/%5F%5Fmeta.json', '../otra/a.txt', 'a%2Fb.txt', 'a?b.txt', 'a#b.txt', './a.txt', 'a//b.txt', 'a\\b.txt', 'a\nb.txt', '\ud800.txt', 'a.txt ']) {
+    await storage.putAsset('carpeta', name, 'x', 'text/plain');
+    const asset = { name, contentType: 'text/plain' };
+    assert.equal((await createShare(storage, 'carpeta', { title: 'C', lang: 'es', kind: 'generated', assets: [asset] })).status, 400, name);
+    await seed(storage, 'vieja', [[name, 'x', 'text/plain']]);
+    const res = await handleStreamAsset(new Request(`${BASE}/vieja/x`), { params: Promise.resolve({ slug: 'vieja', filename: [name] }) });
+    assert.equal(res.status, 404, name);
+    // Recorded before the rule, it can still be removed.
+    const gone = await handleDeleteAsset(new Request(`${BASE}/x`, { method: 'DELETE', headers: { authorization: `Bearer ${process.env.SHARE_API_TOKEN}` } }), {
+      params: Promise.resolve({ slug: 'vieja', name: name.split('/') }),
+    });
+    assert.equal(gone.status, 200, name);
+    assert.equal(await storage.getMeta('vieja'), null);
+  }
+  for (const name of ['Informe final (v2).pdf', 'año.txt', 'fotos/1.png', ' informe.pdf']) assert.ok(isValidAssetName(name), name);
+});
+
+test('malformed or repeated files are a rejection, not a crash', async () => {
+  const storage = new MemoryStorage();
+  await storage.putAsset('carpeta', 'a.txt', 'x', 'text/plain');
+  const file = { name: 'a.txt', contentType: 'text/plain' };
+  const folder = { title: 'C', lang: 'es', kind: 'generated' };
+  for (const assets of [[null], ['a.txt'], [{ ...file, originalName: { x: 1 } }], [file, file]]) {
+    assert.equal((await createShare(storage, 'carpeta', { ...folder, assets })).status, 400, JSON.stringify(assets));
+  }
+});
+
+test('of two callers creating the same share, one gets a conflict and changes nothing', async () => {
+  // The slow one has checked that the slug is free and is still looking at its files.
+  class Slow extends MemoryStorage {
+    async headAsset(slug, name) {
+      if (name === 'x.txt') await new Promise((resolve) => setTimeout(resolve, 20));
+      return super.headAsset(slug, name);
+    }
+  }
+  const storage = new Slow();
+  await storage.putAsset('informe', 'x.txt', 'x', 'text/plain');
+  const slow = createShare(storage, 'informe', { title: 'Lenta', lang: 'es', kind: 'generated', assets: [{ name: 'x.txt', contentType: 'text/plain' }] });
+  assert.ok((await createShare(storage, 'informe', { title: 'Rápida', lang: 'es', kind: 'uploaded', html: '<p>uno</p>' })).created);
+  assert.equal((await slow).status, 409);
+  assert.equal((await storage.getMeta('informe')).title, 'Rápida');
+
+  const pages = await Promise.all(
+    ['uno', 'dos', 'tres'].map((title) => createShare(storage, 'pagina', { title, lang: 'es', kind: 'uploaded', html: title }))
+  );
+  const winner = pages.filter((p) => p.created);
+  assert.equal(winner.length, 1);
+  const html = await new Response((await storage.getAsset('pagina', '__page.html')).stream).text();
+  assert.equal(html, winner[0].meta.title, 'the page is the one of the record');
+});
+
+test('a page that cannot be stored leaves no share behind', async () => {
+  class Broken extends MemoryStorage {
+    async putAsset() {
+      throw new Error('store down');
+    }
+  }
+  const storage = new Broken();
+  await assert.rejects(createShare(storage, 'pagina', { title: 'T', lang: 'es', kind: 'uploaded', html: 'x' }), /store down/);
+  assert.equal(await storage.getMeta('pagina'), null);
+});
+
+test('a page being stored never lands on one that is newer', async () => {
+  // While the first publication is between its record and its page, `meanwhile` runs.
+  class Interrupted extends MemoryStorage {
+    async putAsset(...args) {
+      const { meanwhile } = this;
+      this.meanwhile = undefined;
+      await meanwhile?.();
+      if (this.broken) throw new Error('store down');
+      return super.putAsset(...args);
+    }
+  }
+  const page = (title) => ({ title, lang: 'es', kind: 'uploaded', html: title });
+  const htmlOf = async (storage) => new Response((await storage.getAsset('pagina', '__page.html')).stream).text();
+
+  for (const broken of [false, true]) {
+    const storage = new Interrupted();
+    storage.meanwhile = async () => {
+      await storage.deleteShare('pagina');
+      assert.ok((await createShare(storage, 'pagina', { ...page('segunda'), password: 'una contraseña' })).created);
+      storage.broken = broken;
+    };
+    const first = createShare(storage, 'pagina', page('primera'));
+    if (broken) await assert.rejects(first, /store down/);
+    else await first;
+    assert.equal((await storage.getMeta('pagina')).title, 'segunda', `broken: ${broken}`);
+    assert.equal(await htmlOf(storage), 'segunda', `broken: ${broken}`);
+  }
+
+  // A page without a record is nobody's: it does not block the name.
+  const storage = new MemoryStorage();
+  await storage.putAsset('pagina', '__page.html', 'resto', 'text/html');
+  assert.ok((await createShare(storage, 'pagina', page('nueva'))).created);
+  assert.equal(await htmlOf(storage), 'nueva');
+});
+
+test('a content type that could not be sent as a header is refused', () => {
+  for (const type of ['image/png;\n a=b', 'image/png;\u2028a=b', 'image/png; a="中"', 'image/png; a="\x7f"']) assert.equal(isValidContentType(type), false, JSON.stringify(type));
+  for (const type of ['text/plain;', 'text/plain ; charset=utf-8', 'multipart/mixed; boundary="a b"']) {
+    assert.ok(isValidContentType(type), type);
+    new Response('', { headers: { 'content-type': servingOf(type).contentType } });
+  }
+});
+
+test('a publication never ends up serving the page of an older one, nor none', async () => {
+  const page = (title) => ({ title, lang: 'es', kind: 'uploaded', html: `<p>${title}</p>` });
+  const stateOf = async (storage) => {
+    const asset = await storage.getAsset('pagina', '__page.html');
+    return [(await storage.getMeta('pagina'))?.title, asset && (await new Response(asset.stream).text())];
+  };
+  // Runs `before` once, right before the page called `title` is written.
+  const around = (title, before) => {
+    const storage = new MemoryStorage();
+    const { putAsset } = storage;
+    storage.putAsset = async (...args) => {
+      if (before && args[2] === `<p>${title}</p>`) {
+        const run = before;
+        before = undefined;
+        await run(storage, putAsset.bind(storage));
+      }
+      return putAsset.apply(storage, args);
+    };
+    return storage;
+  };
+
+  // The page of a share deleted meanwhile arrives late, after the second one claimed the name.
+  let storage = around('segunda', (_, put) => put('pagina', '__page.html', '<p>privada</p>', 'text/html'));
+  assert.equal((await createShare(storage, 'pagina', page('segunda'))).status, 409);
+  assert.equal(await storage.getMeta('pagina'), null, 'the older page is not left published');
+
+  // A replacement writes its page first, and its record at the very moment the claim is taken back.
+  storage = around('primera', async (s, put) => {
+    await put('pagina', '__page.html', '<p>reemplazo</p>', 'text/html');
+    const { readMeta } = s;
+    let reads = 0;
+    s.readMeta = async (slug) => {
+      const read = await readMeta.call(s, slug);
+      // The first read finds the claim standing, the second is the take-back's own.
+      if ((reads += 1) === 2) await s.saveMeta(slug, { ...read.meta, title: 'reemplazo' }, { ifMatch: read.etag });
+      return read;
+    };
+  });
+  assert.equal((await createShare(storage, 'pagina', page('primera'))).status, 409);
+  assert.deepEqual(await stateOf(storage), ['reemplazo', '<p>reemplazo</p>']);
+
+  // Somebody replaces the share before its first page is written: their page stays.
+  storage = around('primera', (s, put) => {
+    s.putAsset = put;
+    return replaceShare(s, 'pagina', page('reemplazo'));
+  });
+  assert.ok((await createShare(storage, 'pagina', page('primera'))).created);
+  assert.deepEqual(await stateOf(storage), ['reemplazo', '<p>reemplazo</p>']);
+
+  // A deletion still going on takes away the leftover page this one was going to write over.
+  storage = around('nueva', (s) => s.deleteBlobs(['pagina/__page.html']));
+  await storage.putAsset('pagina', '__page.html', 'resto', 'text/html');
+  assert.ok((await createShare(storage, 'pagina', page('nueva'))).created);
+  assert.deepEqual(await stateOf(storage), ['nueva', '<p>nueva</p>']);
+});
+
+test('a record with a name that has no URL breaks neither the listing nor its page', async () => {
+  const storage = new MemoryStorage();
+  await seed(storage, 'rota', [['\ud800.txt', 'x', 'text/plain']]);
+  assert.equal(toShareDetail(await storage.getMeta('rota')).assets.length, 1);
+  setStorageForTesting(storage);
+  const page = await handleViewShare(new Request(`${BASE}/rota`), { params: Promise.resolve({ slug: 'rota' }) });
+  assert.equal(page.status, 200);
 });

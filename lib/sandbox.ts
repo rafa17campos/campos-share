@@ -2,7 +2,7 @@
  * lib/sandbox.ts
  *
  * The Content-Security-Policy every piece of content we did not write is served under: uploaded
- * pages, and HTML, SVG or XML files in a folder. `sandbox` gives it an opaque origin, so it cannot
+ * pages, and the files of a folder except those lib/contentType.ts knows to be harmless. `sandbox` gives it an opaque origin, so it cannot
  * read this origin's cookies or storage or call its API with the visitor's credentials.
  *
  * What it may do inside that box:

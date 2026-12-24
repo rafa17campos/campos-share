@@ -412,14 +412,14 @@ export function renderSharePage(
   if (!isProtected && !isExpiring) {
     const firstImage = meta.assets.find((a) => a.contentType.toLowerCase().startsWith('image/'));
     if (firstImage) {
-      const ogImageUrl = `${baseUrl}/${encodeURIComponent(meta.slug)}/${encodeURIComponent(firstImage.name)}`;
+      const ogImageUrl = `${baseUrl}/${encodeURIComponent(meta.slug)}/${encodeURIComponent(firstImage.name.toWellFormed())}`;
       ogImageTag = `\n  <meta property="og:image" content="${escapeHtml(ogImageUrl)}">`;
     }
   }
 
   const assetCards = meta.assets
     .map((asset) => {
-      const assetUrl = `${baseUrl}/${encodeURIComponent(meta.slug)}/${encodeURIComponent(asset.name)}`;
+      const assetUrl = `${baseUrl}/${encodeURIComponent(meta.slug)}/${encodeURIComponent(asset.name.toWellFormed())}`;
       return `
     <article class="asset-card">
       <div class="asset-header">

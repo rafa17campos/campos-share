@@ -13,10 +13,11 @@ delete process.env.MCP_STATIC_TOKEN_SCOPES;
 delete process.env.MCP_ALLOWED_ORIGINS;
 
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { MemoryStorage, setStorageForTesting } from '../lib/storage.ts';
+import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
 import { closeMcpHandlerForTesting, serveMcp } from '../lib/mcp/server.ts';
 import { GET as handleViewShare } from '../app/[slug]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
+import { createShare } from '../lib/shares.ts';
 import { verifyPassword } from '../lib/auth.ts';
 import { toolCallLimiter } from '../lib/mcp/ratelimit.ts';
 import { signAccessToken } from '../lib/oauth/tokens.ts';
@@ -390,6 +391,87 @@ test('upload_file decodes base64, honours prefix and title, and adds to an exist
   assert.match(duplicate.content[0].text, /already exists/);
   assert.match(duplicate.content[0].text, /update_file/);
   await client.close();
+});
+
+test('of two uploads of the same new file, one is refused and touches nothing', async () => {
+  for (const prefix of ['nueva', 'existente']) {
+    const storage = fresh();
+    await storage.putAsset('existente', 'z.txt', 'z', 'text/plain');
+    await createShare(storage, 'existente', { title: 'E', lang: 'es', kind: 'generated', assets: [{ name: 'z.txt', contentType: 'text/plain' }] });
+    // Both look before either has written.
+    const { getMeta } = storage;
+    storage.getMeta = async (slug) => {
+      const meta = await getMeta.call(storage, slug);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return meta;
+    };
+    const client = await connect(STATIC_TOKEN);
+    const upload = (content) => client.callTool({ name: 'upload_file', arguments: { filename: 'a.txt', content, encoding: 'text', prefix } });
+    const contents = ['uno', 'el segundo'];
+    const results = await Promise.all(contents.map(upload));
+    await client.close();
+
+    const won = results.findIndex((r) => !r.isError);
+    assert.equal(results.filter((r) => r.isError).length, 1, prefix);
+    assert.match(results[1 - won].content[0].text, /already exists/);
+    assert.equal(await new Response((await storage.getAsset(prefix, 'a.txt')).stream).text(), contents[won]);
+    const asset = (await storage.getMeta(prefix)).assets.find((a) => a.name === 'a.txt');
+    assert.equal(asset.sha256, createHash('sha256').update(contents[won]).digest('hex'));
+  }
+});
+
+test('a refused upload leaves alone the bytes that are not its own, or are published after all', async () => {
+  const upload = async () => {
+    const client = await connect(STATIC_TOKEN);
+    const result = await client.callTool({ name: 'upload_file', arguments: { filename: 'a.txt', content: 'uno', encoding: 'text', prefix: 'nueva' } });
+    await client.close();
+    assert.equal(result.isError, true);
+  };
+  const text = async (storage) => new Response((await storage.getAsset('nueva', 'a.txt')).stream).text();
+
+  // Somebody else stored the same name before the refusal; they have not recorded it yet.
+  let storage = fresh();
+  storage.saveMeta = async () => {
+    await storage.putAsset('nueva', 'a.txt', 'de otro', 'text/plain');
+    throw new MetaConflictError('nueva');
+  };
+  await upload();
+  assert.equal(await text(storage), 'de otro');
+
+  // The record was saved, and only its answer said otherwise.
+  storage = fresh();
+  const { saveMeta } = storage;
+  storage.saveMeta = async (...args) => {
+    await saveMeta.apply(storage, args);
+    throw new MetaConflictError('nueva');
+  };
+  await upload();
+  assert.equal(await text(storage), 'uno');
+});
+
+test('an upload that cannot be recorded takes its bytes with it', async () => {
+  const storage = fresh();
+  storage.saveMeta = async () => {
+    throw new MetaConflictError('nueva');
+  };
+  const client = await connect(STATIC_TOKEN);
+  const result = await client.callTool({ name: 'upload_file', arguments: { filename: 'a.txt', content: 'x', encoding: 'text', prefix: 'nueva' } });
+  await client.close();
+  assert.equal(result.isError, true);
+  assert.equal(await storage.getAsset('nueva', 'a.txt'), null);
+});
+
+test('an upload with an unusable content type stores nothing', async () => {
+  const storage = fresh();
+  const { putAsset } = storage;
+  storage.putAsset = (...args) => ((storage.putAsset.calls += 1), putAsset.apply(storage, args));
+  storage.putAsset.calls = 0;
+  const client = await connect(STATIC_TOKEN);
+  const result = await client.callTool({ name: 'upload_file', arguments: { filename: 'a.txt', content: 'x', encoding: 'text', prefix: 'nueva', content_type: 'image/png, text/html' } });
+  await client.close();
+  assert.equal(result.isError, true);
+  assert.equal(storage.putAsset.calls, 0, 'nothing is stored that would have to be deleted');
+  assert.equal(await storage.getAsset('nueva', 'a.txt'), null);
 });
 
 test('upload_file refuses bad input with actionable messages', async () => {

@@ -12,7 +12,8 @@
 import crypto from 'node:crypto';
 import type { AuthInfo, CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import type { ShareMeta, StorageProvider } from '../storage.ts';
+import { ASSET_NAME_RULE, rejectContentType } from '../shareInput.ts';
+import { AssetConflictError, type ShareMeta, type StorageProvider } from '../storage.ts';
 import {
   appendAssets,
   assetUrl,
@@ -114,7 +115,8 @@ function formatBytes(n: number): string {
 
 type ParsedPath = { prefix: string; filename: string | null };
 
-function parsePath(path: string): ParsedPath | CallToolResult {
+/** `published` lets any name through, to reach a file recorded before a naming rule existed. */
+function parsePath(path: string, { published = false } = {}): ParsedPath | CallToolResult {
   const trimmed = path.trim().replace(/^\/+/, '');
   const slash = trimmed.indexOf('/');
   const prefix = slash < 0 ? trimmed : trimmed.slice(0, slash);
@@ -122,8 +124,8 @@ function parsePath(path: string): ParsedPath | CallToolResult {
   if (!isValidSlug(prefix)) {
     return fail(`"${prefix}" is not a valid prefix: lowercase letters, digits and single hyphens only.`);
   }
-  if (filename !== null && !isValidAssetName(filename)) {
-    return fail(`"${filename}" is not a valid file name.`);
+  if (filename !== null && !published && !isValidAssetName(filename)) {
+    return fail(`"${filename}" is not a valid file name: ${ASSET_NAME_RULE}.`);
   }
   return { prefix, filename };
 }
@@ -203,7 +205,7 @@ function describeAccess(meta: ShareMeta): string {
 function checkFilename(filename: string): CallToolResult | null {
   if (!isValidAssetName(filename)) {
     return fail(
-      `"${filename}" is not a valid file name: no leading slash, no "..", no backslash, no segment starting with "__".`
+      `"${filename}" is not a valid file name: ${ASSET_NAME_RULE}.`
     );
   }
   return null;
@@ -355,6 +357,9 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         mimeFromFilename(args.filename) ||
         (args.encoding === 'text' ? 'text/plain; charset=utf-8' : 'application/octet-stream');
 
+      const refused = rejectContentType(contentType);
+      if (refused) return failRejection(refused);
+
       const slug = await chooseSlug(storage, args.prefix, args.filename);
       if (typeof slug !== 'string') return slug;
 
@@ -370,7 +375,15 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         }
       }
 
-      await storage.putAsset(slug, args.filename, bytes, contentType);
+      let etag: string;
+      try {
+        ({ etag } = await storage.putAsset(slug, args.filename, bytes, contentType, { ifAbsent: true }));
+      } catch (err) {
+        if (!(err instanceof AssetConflictError)) throw err;
+        return fail(
+          `"${slug}/${args.filename}" already exists: another upload stored it a moment ago, or an earlier one never finished. Nothing was overwritten. Check it with get_file_info; if it is not published, complete_upload publishes what is stored there. Or choose another file name.`
+        );
+      }
 
       const asset = { name: args.filename, originalName: args.filename, contentType, sha256: sha256Hex(bytes) };
       const result = existing
@@ -382,7 +395,9 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             assets: [asset],
           });
       if (isRejection(result)) {
-        await storage.deleteBlobs([`${slug}/${args.filename}`]).catch(() => undefined);
+        // The bytes go, unless a record already names them or somebody else has replaced them.
+        const named = (await storage.getMeta(slug))?.assets.some((a) => a.name === args.filename);
+        if (!named) await storage.deleteAssetAt(slug, args.filename, etag).catch(() => undefined);
         return failRejection(result);
       }
 
@@ -1286,7 +1301,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
     async (args, ctx) => {
       const denied = requireScope(ctx as ToolContext, SCOPE_DELETE);
       if (denied) return denied;
-      const parsed = parsePath(args.path);
+      const parsed = parsePath(args.path, { published: true });
       if ('content' in parsed) return parsed;
       const { prefix, filename } = parsed;
 

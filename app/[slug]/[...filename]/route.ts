@@ -1,5 +1,7 @@
 import { hasExpired } from '../../../lib/shareInput.ts';
-import { getStorage, isReservedAssetName } from '../../../lib/storage.ts';
+import { getStorage } from '../../../lib/storage.ts';
+import { isValidAssetName } from '../../../lib/shares.ts';
+import { servingOf } from '../../../lib/contentType.ts';
 import {
   verifyUnlockCookieValue,
   unlockBinding,
@@ -8,18 +10,6 @@ import {
 import { UNTRUSTED_CONTENT_POLICY } from '../../../lib/sandbox.ts';
 
 const SLUG_REGEX = /^[a-z0-9]+(-[a-z0-9]+)*$/;
-
-/**
- * Types a browser runs script in when opened directly. Such a file is content we did not write,
- * like an uploaded page, so it gets the same sandbox: an opaque origin, no cookies, no reach into
- * other shares. Everything else (images, PDFs, media, downloads) is served as is.
- */
-const SCRIPTABLE_TYPES = ['text/html', 'application/xhtml+xml', 'image/svg+xml', 'text/xml', 'application/xml', 'text/xsl'];
-
-function isScriptable(contentType: string): boolean {
-  const type = contentType.split(';')[0].trim().toLowerCase();
-  return SCRIPTABLE_TYPES.includes(type) || type.endsWith('+xml');
-}
 
 function notFound(): Response {
   return new Response('Not Found', {
@@ -43,7 +33,7 @@ export async function GET(
 
   const assetName = filename.join('/');
   // Prevent path traversal or reserved system blobs (any segment starting with __)
-  if (assetName.includes('..') || assetName.startsWith('/') || isReservedAssetName(assetName)) {
+  if (!isValidAssetName(assetName)) {
     return notFound();
   }
 
@@ -104,14 +94,15 @@ export async function GET(
     cacheControl = 'private, max-age=0, must-revalidate';
   }
 
+  const { contentType, sandboxed } = servingOf(declared);
   const headers: Record<string, string> = {
-    'Content-Type': declared,
+    'Content-Type': contentType,
     'Cache-Control': cacheControl,
     'X-Robots-Tag': 'noindex, nofollow',
     'X-Content-Type-Options': 'nosniff',
     ETag: asset.etag,
   };
-  if (isScriptable(declared)) {
+  if (sandboxed) {
     headers['Content-Security-Policy'] = UNTRUSTED_CONTENT_POLICY;
   }
 

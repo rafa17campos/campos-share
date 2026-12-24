@@ -156,8 +156,9 @@ export interface ContentForUpdate {
 }
 
 /** Saves of a record carry a fresh `rev`, so its bytes, and with them its ETag, never repeat. */
-function serializeMeta(meta: ShareMeta): string {
-  return JSON.stringify({ ...meta, rev: randomUUID() }, null, 2);
+function serializeMeta(meta: ShareMeta): { rev: string; body: string } {
+  const rev = randomUUID();
+  return { rev, body: JSON.stringify({ ...meta, rev }, null, 2) };
 }
 
 /**
@@ -184,12 +185,15 @@ function isNotFound(err: unknown): boolean {
 export interface SaveMetaOptions {
   /** Write only if the record still carries this ETag; otherwise throw `MetaConflictError`. */
   ifMatch?: string;
+  /** Write only if the slug has no record yet; otherwise throw `MetaConflictError`. */
+  ifAbsent?: boolean;
 }
 
 export interface StorageProvider {
   getMeta(slug: string): Promise<ShareMeta | null>;
   readMeta(slug: string): Promise<MetaRead | null>;
-  saveMeta(slug: string, meta: ShareMeta, options?: SaveMetaOptions): Promise<void>;
+  /** Returns the `rev` this save gave the record, by which its author can recognise it later. */
+  saveMeta(slug: string, meta: ShareMeta, options?: SaveMetaOptions): Promise<string>;
   putAsset(
     slug: string,
     filename: string,
@@ -207,6 +211,8 @@ export interface StorageProvider {
   createUploadTokens(slug: string, files: UploadRequestFile[]): Promise<UploadTokensResult>;
   deleteShare(slug: string): Promise<void>;
   deleteBlobs(urls: string[]): Promise<void>;
+  /** Deletes one file only while it still carries `etag`; does nothing once somebody else wrote it. */
+  deleteAssetAt(slug: string, filename: string, etag: string): Promise<void>;
   /** Every share's record, or only those whose slug starts with `slugPrefix`, filtered before any record is read. */
   listAllShares(slugPrefix?: string): Promise<ShareMeta[]>;
   listOrphanPrefixes(olderThanMs?: number): Promise<string[]>;
@@ -285,21 +291,32 @@ export class VercelBlobStorage implements StorageProvider {
     return this.readForUpdate(`${slug}/${filename}`);
   }
 
-  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<void> {
+  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<string> {
     const metaPath = `${slug}/__meta.json`;
+    const { rev, body } = serializeMeta(meta);
     try {
-      await put(metaPath, serializeMeta(meta), {
+      await put(metaPath, body, {
         access: BLOB_ACCESS,
         contentType: 'application/json; charset=utf-8',
         addRandomSuffix: false,
-        allowOverwrite: true,
+        allowOverwrite: !options.ifAbsent,
         cacheControlMaxAge: BLOB_CACHE_MAX_AGE_SECONDS,
         token: this.token,
         ...(options.ifMatch ? { ifMatch: options.ifMatch } : {}),
       });
+      return rev;
     } catch (err: unknown) {
       if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') {
         throw new MetaConflictError(slug);
+      }
+      // As in putAsset, a create-only put onto an existing record has no error of its own. The SDK
+      // retries, so the record found may be the one just written: `rev` tells it apart.
+      if (options.ifAbsent) {
+        const now = await this.fetchBytes(metaPath).catch(() => null);
+        if (now) {
+          if (new TextDecoder().decode(now) === body) return rev;
+          throw new MetaConflictError(slug);
+        }
       }
       throw err;
     }
@@ -330,10 +347,15 @@ export class VercelBlobStorage implements StorageProvider {
         throw new AssetConflictError(slug, filename);
       }
       // Blob has no dedicated error for a create-only put onto an existing pathname (the SDK reports
-      // it as an unknown error), so ask the store: if the file exists now, somebody else created it.
+      // it as an unknown error), so ask the store. The SDK retries, so a file with these very bytes
+      // is this write, whose answer got lost; any other was created by somebody else.
       if (options.ifAbsent) {
-        const now = await this.headAsset(slug, filename).catch(() => null);
-        if (now?.exists) throw new AssetConflictError(slug, filename);
+        const now = await this.readForUpdate(assetPath).catch(() => null);
+        if (now) {
+          const bytes = Buffer.from(body);
+          if (!bytes.equals(now.data)) throw new AssetConflictError(slug, filename);
+          return { url: assetPath, size: bytes.length, etag: now.etag };
+        }
       }
       throw err;
     }
@@ -428,6 +450,15 @@ export class VercelBlobStorage implements StorageProvider {
   async deleteBlobs(urls: string[]): Promise<void> {
     if (urls.length === 0) return;
     await del(urls, { token: this.token });
+  }
+
+  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<void> {
+    try {
+      await del(`${slug}/${filename}`, { token: this.token, ifMatch: etag });
+    } catch (err: unknown) {
+      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') return;
+      throw err;
+    }
   }
 
   async deleteShare(slug: string): Promise<void> {
@@ -562,17 +593,19 @@ export class MemoryStorage implements StorageProvider {
     return { meta: JSON.parse(text) as ShareMeta, etag: memoryEtag(entry.data) };
   }
 
-  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<void> {
+  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<string> {
     if (options.ifMatch) {
       const current = this.blobs.get(`${slug}/__meta.json`);
       if (!current || memoryEtag(current.data) !== options.ifMatch) throw new MetaConflictError(slug);
     }
-    const data = new TextEncoder().encode(serializeMeta(meta));
+    if (options.ifAbsent && this.blobs.has(`${slug}/__meta.json`)) throw new MetaConflictError(slug);
+    const { rev, body } = serializeMeta(meta);
     this.blobs.set(`${slug}/__meta.json`, {
-      data,
+      data: new TextEncoder().encode(body),
       contentType: 'application/json; charset=utf-8',
       uploadedAt: new Date(),
     });
+    return rev;
   }
 
   async putAsset(
@@ -688,6 +721,11 @@ export class MemoryStorage implements StorageProvider {
         }
       }
     }
+  }
+
+  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<void> {
+    const current = this.blobs.get(`${slug}/${filename}`);
+    if (current && memoryEtag(current.data) === etag) this.blobs.delete(`${slug}/${filename}`);
   }
 
   async deleteShare(slug: string): Promise<void> {
