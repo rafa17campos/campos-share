@@ -10,6 +10,7 @@
  * The share operations are the ones in `lib/shares.ts`, as for `/api` and `/mcp`.
  */
 
+import crypto from 'node:crypto';
 import { clientAddress, RateLimiter } from '../mcp/ratelimit.ts';
 import type { DeclaredFile, ShareInputBody, ShareInputRejection } from '../shareInput.ts';
 import {
@@ -19,6 +20,7 @@ import {
   contentVersion,
   createShare,
   deleteShare,
+  hasExpired,
   isRejection,
   issueUploadUrls,
   listShares,
@@ -151,11 +153,11 @@ async function passkeyOptions(request: Request, session: AdminSession | null): P
   }
   if (!session) return unauthorized();
   const { action, state } = body;
-  const slug = typeof action === 'string' && action.length <= 512 ? slugOfAction(action) : null;
-  if (typeof action !== 'string' || !slug) return refuse(400, 'invalid', 'Field "action" does not name an action');
+  const subject = typeof action === 'string' && action.length <= 512 ? await subjectOf(action) : null;
+  if (typeof action !== 'string' || !subject) return refuse(400, 'invalid', 'Field "action" does not name an action');
   if (typeof state !== 'string') return refuse(400, 'invalid', 'Field "state" is required, as the share was read with');
   // What gets signed is what the owner was looking at, not whatever is there by now.
-  if (state !== (await stateOf(slug))) return refuse(409, 'stale', `Share "${slug}" changed since it was read`);
+  if (state !== subject.state) return refuse(409, 'stale', `What "${action}" is about changed since it was read`);
   const { challenge, setCookie } = await createChallenge({ action, sid: session.id, state });
   return json({ challenge, rpId, allow: getAdminPasskeys().map((p) => p.id) }, 200, [setCookie]);
 }
@@ -189,37 +191,60 @@ async function passkeyVerify(request: Request, session: AdminSession | null): Pr
   return json({ confirmation: await createConfirmation(pending.purpose, passkey, pending.expiresAt) }, 200, [spent]);
 }
 
-/** The share an action is about: actions read `verb:slug` or `verb:slug/file`. */
+/** The one action about several shares: all those expired. */
+const DELETE_EXPIRED = 'delete-expired';
+
+/** The share any other action is about: they read `verb:slug` or `verb:slug/file`. */
 function slugOfAction(action: string): string | null {
   const slug = action.slice(action.indexOf(':') + 1).split('/')[0];
   return SLUG_REGEX.test(slug) ? slug : null;
 }
 
-/** Changes with every write to the share (`rev`), and when it is deleted and published again. */
-async function stateOf(slug: string): Promise<string> {
-  return stateOfRecord(await getStorage().getMeta(slug));
+/** The records an action is about and the state they are in, both from the same read. */
+type Subject = { metas: ShareMeta[]; state: string };
+
+/** What an action is about, as it is now; null when it names nothing. */
+async function subjectOf(action: string): Promise<Subject | null> {
+  if (action === DELETE_EXPIRED) {
+    const metas = await listExpired(getStorage());
+    return { metas, state: stateOfAll(metas) };
+  }
+  const slug = slugOfAction(action);
+  if (!slug) return null;
+  const meta = await getStorage().getMeta(slug);
+  return { metas: meta ? [meta] : [], state: stateOfRecord(meta) };
 }
 
+/** Changes with every write to the share (`rev`), and when it is deleted and published again. */
 function stateOfRecord(meta: ShareMeta | null): string {
   return meta ? `${meta.createdAt} ${meta.rev ?? ''}` : '';
 }
 
-/** Runs `then` only when the request carries a passkey confirmation of exactly this action. */
+/** Also changes when a share joins or leaves the set. */
+function stateOfAll(metas: ShareMeta[]): string {
+  const states = metas.map((meta) => [meta.slug, stateOfRecord(meta)]);
+  return crypto.createHash('sha256').update(JSON.stringify(states)).digest('base64url');
+}
+
+/**
+ * Runs `then` only when the request carries a passkey confirmation of exactly this action. It gets the
+ * records whose state was checked: reading them again could bring some that nobody signed for.
+ */
 async function confirmed(
   request: Request,
   session: AdminSession,
   action: string,
-  then: () => Promise<Response>
+  then: (signer: AdminPasskey, metas: ShareMeta[]) => Promise<Response>
 ): Promise<Response> {
-  const slug = slugOfAction(action);
-  const passkey = slug
-    ? await readConfirmation(request.headers.get(CONFIRMATION_HEADER), { action, sid: session.id, state: await stateOf(slug) })
+  const subject = await subjectOf(action);
+  const passkey = subject
+    ? await readConfirmation(request.headers.get(CONFIRMATION_HEADER), { action, sid: session.id, state: subject.state })
     : null;
-  if (!passkey) {
+  if (!subject || !passkey) {
     log(action, session.passkey, 403);
     return refuse(403, 'unconfirmed', `Confirm "${action}" with a passkey`);
   }
-  return logged(action, passkey, then);
+  return logged(action, passkey, () => then(passkey, subject.metas));
 }
 
 /** What was tried, with which passkey, and how it ended; never file content, titles or passwords. */
@@ -261,10 +286,47 @@ async function readForPanel(storage: StorageProvider, slug: string): Promise<Res
   return json({ ...toShareDetail(meta), state: stateOfRecord(meta), pageVersion: page ? contentVersion(page.etag) : null });
 }
 
+const listExpired = async (storage: StorageProvider) => (await listShares(storage)).filter((meta) => hasExpired(meta.expiresAt));
+
+/** Every expired share, with the state to hand back to delete them all. */
+async function readExpired(storage: StorageProvider): Promise<Response> {
+  const metas = await listExpired(storage);
+  return json({ shares: metas.map(toShareDetail), state: stateOfAll(metas) });
+}
+
+/**
+ * Deletes the shares signed for, one by one, each looked at again first: one that changed since then
+ * stays. One that fails stays too, and does not keep the others from going.
+ */
+async function deleteExpired(storage: StorageProvider, signer: AdminPasskey, metas: ShareMeta[]): Promise<Response> {
+  let deleted = 0;
+  let left = 0;
+  for (const meta of metas) {
+    const event = `delete-share:${meta.slug}`;
+    try {
+      const now = await storage.getMeta(meta.slug);
+      if (!now) continue; // somebody else deleted it
+      if (stateOfRecord(now) !== stateOfRecord(meta)) {
+        left += 1;
+        continue;
+      }
+      await logged(event, signer, async () => {
+        await deleteShare(storage, meta.slug);
+        return json({});
+      });
+      deleted += 1;
+    } catch (err) {
+      console.error(event, (err as Error)?.name, (err as Error)?.message);
+      left += 1;
+    }
+  }
+  return json({ deleted, left });
+}
+
 const written = (result: ShareWriteResult | { meta: ShareMeta } | ShareInputRejection, status = 200) =>
   isRejection(result) ? rejected(result) : json(toShareDetail(result.meta), status);
 
-/** `path` is what follows `/admin/api`: uploads, shares, shares/{slug}, shares/{slug}/assets[/{name}]. */
+/** `path` is what follows `/admin/api`: uploads, expired, shares, shares/{slug}, shares/{slug}/assets[/{name}]. */
 async function handleShares(request: Request, session: AdminSession, path: string[]): Promise<Response> {
   const { method } = request;
   const storage = getStorage();
@@ -272,6 +334,10 @@ async function handleShares(request: Request, session: AdminSession, path: strin
   const name = rest.join('/');
 
   if (method === 'GET' && resource === 'shares' && path.length === 1) return listForPanel(storage);
+  if (resource === 'expired' && path.length === 1) {
+    if (method === 'GET') return readExpired(storage);
+    if (method === 'DELETE') return confirmed(request, session, DELETE_EXPIRED, (signer, metas) => deleteExpired(storage, signer, metas));
+  }
   if (slug !== undefined && !SLUG_REGEX.test(slug)) return unknownRoute();
   if (method === 'GET' && resource === 'shares' && path.length === 2) return readForPanel(storage, slug);
 

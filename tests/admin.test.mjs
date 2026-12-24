@@ -288,6 +288,8 @@ test('nothing past the login answers without a session', async () => {
     ['POST', '/admin/api/logout', {}],
     ['POST', '/admin/api/passkey/options', { action: 'delete-share:pagina', state: '' }],
     ['GET', '/admin/api/shares/pagina'],
+    ['GET', '/admin/api/expired'],
+    ['DELETE', '/admin/api/expired'],
     ['GET', '/admin/api/whatever'],
   ]) {
     assert.equal((await new Browser().send(method, path, body)).status, 401, `${method} ${path}`);
@@ -612,6 +614,114 @@ test('what gets signed is the share the owner was shown, not whatever is there b
   await storage.deleteShare('carpeta');
   await seedPage(storage, 'carpeta');
   assert.equal((await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:carpeta', state: before })).status, 409);
+});
+
+test('deleting what has expired takes one signature, for exactly the shares that were listed', async () => {
+  const storage = configure();
+  const past = '2020-01-01T00:00:00Z';
+  await seedPage(storage, 'vieja', { expiresAt: past });
+  await seedPage(storage, 'antigua', { expiresAt: past });
+  await seedPage(storage, 'futura', { expiresAt: '2099-01-01T00:00:00Z' });
+  await seedPage(storage, 'eterna');
+  const browser = await loggedIn();
+  const expired = async () => (await browser.send('GET', '/admin/api/expired')).json();
+  const options = (state) => browser.send('POST', '/admin/api/passkey/options', { action: 'delete-expired', state });
+  const remove = (headers) => browser.send('DELETE', '/admin/api/expired', undefined, headers);
+  const slugs = async () => (await storage.listAllShares()).map((m) => m.slug).sort();
+
+  const first = await expired();
+  assert.deepEqual(first.shares.map((s) => s.slug).sort(), ['antigua', 'vieja']);
+  assert.doesNotMatch(JSON.stringify(first), /passwordHash/);
+  assert.equal((await remove()).status, 403, 'unconfirmed');
+  assert.equal((await remove(await browser.confirm('delete-share:vieja'))).status, 403, 'with the confirmation of another action');
+
+  // Another one expires while the dialog is open: neither signed for nor, once signed, deleted.
+  const sign = async (state) => {
+    const { confirmation } = await (await browser.prove(owner, 'delete-expired', undefined, state)).json();
+    return { 'x-admin-confirmation': confirmation };
+  };
+  const signed = await sign(first.state);
+  await seedPage(storage, 'tercera', { expiresAt: past });
+  assert.equal((await options(first.state)).status, 409);
+  assert.equal((await remove(signed)).status, 403);
+  assert.equal((await slugs()).length, 5);
+
+  logged.length = 0;
+  const now = await expired();
+  const res = await remove(await sign(now.state));
+  assert.deepEqual(await res.json(), { deleted: 3, left: 0 });
+  assert.deepEqual(await slugs(), ['eterna', 'futura']);
+  assert.deepEqual(logged.map((line) => JSON.parse(line).admin).sort(), ['delete-expired', 'delete-share:antigua', 'delete-share:tercera', 'delete-share:vieja']);
+  assert.deepEqual((await expired()).shares, []);
+});
+
+/** Two expired shares, oldest first, and the headers that delete what is expired by then. */
+async function expiredAndSigned(passkey = owner) {
+  const storage = configure();
+  for (const slug of ['uno', 'dos']) await seedPage(storage, slug, { expiresAt: '2020-01-01T00:00:00Z' });
+  const browser = await loggedIn();
+  const { state, shares } = await (await browser.send('GET', '/admin/api/expired')).json();
+  const { confirmation } = await (await browser.prove(passkey, 'delete-expired', undefined, state)).json();
+  logged.length = 0;
+  return {
+    storage,
+    browser,
+    state,
+    slugs: shares.map((s) => s.slug),
+    remove: () => browser.send('DELETE', '/admin/api/expired', undefined, { 'x-admin-confirmation': confirmation }),
+  };
+}
+
+test('an expired share that changes before or while the others are deleted stays', async () => {
+  for (const change of [{ expiresAt: null }, { title: 'Otra' }]) {
+    const { storage, slugs, remove } = await expiredAndSigned();
+    const [first, second] = slugs;
+    const { deleteShare } = storage;
+    storage.deleteShare = async (slug) => {
+      if (slug === first) await storage.saveMeta(second, { ...(await storage.getMeta(second)), ...change });
+      return deleteShare.call(storage, slug);
+    };
+    assert.deepEqual(await (await remove()).json(), { deleted: 1, left: 1 });
+    assert.ok(await storage.getMeta(second));
+  }
+
+  const { storage, browser, state, slugs, remove } = await expiredAndSigned();
+  await storage.saveMeta(slugs[0], { ...(await storage.getMeta(slugs[0])), title: 'Otra' });
+  assert.equal((await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-expired', state })).status, 409);
+  assert.equal((await remove()).status, 403);
+  assert.equal((await storage.listAllShares()).length, 2);
+});
+
+test('a share that expires once the signature is checked is not deleted with the others', async () => {
+  const { storage, remove } = await expiredAndSigned();
+  const { listAllShares } = storage;
+  storage.listAllShares = async (...args) => {
+    storage.listAllShares = listAllShares;
+    const listed = await listAllShares.apply(storage, args);
+    await seedPage(storage, 'intrusa', { expiresAt: '2020-01-01T00:00:00Z' });
+    return listed;
+  };
+  assert.deepEqual(await (await remove()).json(), { deleted: 2, left: 0 });
+  assert.deepEqual((await storage.listAllShares()).map((m) => m.slug), ['intrusa']);
+});
+
+test('an expired share that cannot be deleted does not keep the others, and the log tells them apart', async (t) => {
+  const { storage, slugs, remove } = await expiredAndSigned(phone);
+  const [first, second] = slugs;
+  const { deleteShare } = storage;
+  storage.deleteShare = async (slug) => {
+    if (slug === first) throw new Error('store down');
+    return deleteShare.call(storage, slug);
+  };
+  const errors = t.mock.method(console, 'error', () => {});
+  assert.deepEqual(await (await remove()).json(), { deleted: 1, left: 1 });
+  assert.equal(errors.mock.callCount(), 1);
+  assert.deepEqual((await storage.listAllShares()).map((m) => m.slug), [first]);
+  assert.deepEqual(logged.map((line) => JSON.parse(line)), [
+    { admin: `delete-share:${first}`, passkey: 'phone', status: 500 },
+    { admin: `delete-share:${second}`, passkey: 'phone', status: 200 },
+    { admin: 'delete-expired', passkey: 'phone', status: 200 },
+  ]);
 });
 
 test('a file that is gone cannot be overwritten, which would leave bytes that block its name', async () => {

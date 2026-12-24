@@ -16,6 +16,11 @@ export const MESSAGES = {
     database: 'Database',
     delete: 'Delete',
     deleted: 'Deleted',
+    deleteExpired: (n) => `Delete expired (${n})`,
+    confirmDeleteExpired: (n) =>
+      n === 1 ? 'This expired share is deleted. It cannot be undone.' : `These ${n} expired shares are deleted. It cannot be undone.`,
+    deletedExcept: (deleted, left) => `Deleted: ${deleted}. Not deleted: ${left} (changed meanwhile, or the delete failed)`,
+    noneExpired: 'Nothing has expired',
     description: 'Description (optional)',
     differentType: (ext) => `Choose a .${ext} file: the link keeps its name and type`,
     drop: 'Choose files or drop them here',
@@ -103,6 +108,11 @@ export const MESSAGES = {
     database: 'Base de datos',
     delete: 'Borrar',
     deleted: 'Borrado',
+    deleteExpired: (n) => `Borrar caducados (${n})`,
+    confirmDeleteExpired: (n) =>
+      n === 1 ? 'Se borra lo que ha caducado. No se puede deshacer.' : `Se borran estas ${n} publicaciones caducadas. No se puede deshacer.`,
+    deletedExcept: (deleted, left) => `Borradas: ${deleted}. Sin borrar: ${left} (han cambiado mientras tanto o ha fallado el borrado)`,
+    noneExpired: 'No hay nada caducado',
     description: 'Descripción (opcional)',
     differentType: (ext) => `Elige un fichero .${ext}: el enlace conserva el nombre y el tipo`,
     drop: 'Elige ficheros o suéltalos aquí',

@@ -370,6 +370,7 @@ Set both variables for the Production environment only. A passkey belongs to the
 
 * **Sessions** last one hour, in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Nothing is stored, so logging out forgets the cookie in that browser; to end every session at once, rotate `ADMIN_SESSION_SECRET` and deploy.
 * **Deleting, overwriting a file and replacing a page** need a passkey signature for that one action, on top of the session. The server checks it. It is for the share as the panel showed it: if it changed meanwhile, nothing is signed and nothing is done. It ends two minutes after it was asked for and with the next change to the share, so it does not work on something published later under the same name. The exception is overwriting a file: what the signature gives is an upload URL to that one file, and the store accepts it for 15 minutes.
+* **Deleting everything that has expired** takes one signature, for exactly the shares the dialog lists: if one joins, leaves or changes before the deletion starts, nothing is deleted. One that changes while the others are being deleted stays, as does one whose delete fails, and the panel says how many were left.
 * **Replacing a page** sends only what you edited.
 * **Writes** must come from the panel's own page: `Origin` has to be exactly `$SHARE_BASE_URL`, because `SameSite` alone lets sibling subdomains through.
 * **Scripts** run only with the nonce of each response. `'self'` is not allowed, since uploaded files are served from the same origin.

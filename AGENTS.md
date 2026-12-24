@@ -42,7 +42,7 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
 `/admin` is the same share operations for a person with a passkey (see README, "Owner's panel"). Rules for anyone touching it:
 * **One gate**: every request enters through `handleAdmin` in `lib/admin/handlers.ts`, which checks that the panel is configured, where a write comes from and the session, in that order. Do not add another route file under `app/admin/`.
 * **Its own credentials**: never accept the MCP passphrase, an MCP token or `SHARE_API_TOKEN` here, nor a panel session anywhere else.
-* **Whatever destroys published content goes through `confirmed()`**, with an action that names exactly what is destroyed.
+* **Whatever destroys published content goes through `confirmed()`**, with an action that names exactly what is destroyed. An action on a set (`delete-expired`) cannot name its members, so its `state` covers each of them, and only the records `confirmed()` checked are touched: never list them again.
 * **Answers carry a `code`**: the page words it from `errors` in `messages.js`; the English `error` is for whoever debugs. A new code needs its text there (`tests/admin-client.test.mjs` checks).
 * **The scripts in `public/admin/` are public and unbundled**: no secrets, no `innerHTML`, texts in `messages.js` in English and Spanish. Never put `'self'` in the page's `script-src`: uploaded files live on this origin.
 
