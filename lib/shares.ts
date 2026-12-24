@@ -50,7 +50,7 @@ export const PAGE_ASSET_NAME = '__page.html';
  * Slugs that would sit on top of an application route. The static routes win in Next.js, so a
  * share created under one of these would exist in storage and be unreachable on the web.
  */
-const RESERVED_SLUGS = new Set(['api', 'mcp', 'oauth']);
+const RESERVED_SLUGS = new Set(['admin', 'api', 'mcp', 'oauth']);
 
 export function isValidSlug(slug: unknown): slug is string {
   return typeof slug === 'string' && SLUG_REGEX.test(slug) && !RESERVED_SLUGS.has(slug);
@@ -59,7 +59,7 @@ export function isValidSlug(slug: unknown): slug is string {
 export function invalidSlugRejection(): ShareInputRejection {
   return {
     error:
-      'Invalid slug. Slugs must be lowercase alphanumeric with single hyphens, and "api", "mcp" and "oauth" are reserved.',
+      'Invalid slug. Slugs must be lowercase alphanumeric with single hyphens, and "admin", "api", "mcp" and "oauth" are reserved.',
     status: 400,
   };
 }

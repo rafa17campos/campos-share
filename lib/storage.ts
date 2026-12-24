@@ -112,6 +112,10 @@ export interface UploadTokensResult {
   validUntil: number;
 }
 
+/** Where the presigned upload URLs point, for a page whose Content-Security-Policy has to name it. */
+export const UPLOAD_ENDPOINT =
+  process.env.STORAGE_PROVIDER === 'memory' ? 'https://mock.blob.local/' : 'https://vercel.com/api/blob/';
+
 /** How long a presigned upload URL stays usable. */
 const UPLOAD_URL_TTL_MS = 15 * 60 * 1000;
 

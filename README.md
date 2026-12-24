@@ -68,7 +68,7 @@ Issues a scoped Blob client upload token before files move.
   }
   ```
 * **Errors**: `400` (invalid or reserved slug / missing files / file > 20 MB), `401` (unauthorized), `409` (the slug already holds a file with that name, or is an uploaded page; create never overwrites).
-* An existing slug accepts new file names: that is how a file joins a share. Upload it, then `PUT /api/shares/{slug}` with the full asset list. The slugs `api`, `mcp` and `oauth` are reserved for application routes.
+* An existing slug accepts new file names: that is how a file joins a share. Upload it, then `PUT /api/shares/{slug}` with the full asset list. The slugs `admin`, `api`, `mcp` and `oauth` are reserved for application routes.
 * A file declared with `"overwrite": true` may replace one the share already holds, behind the same URL. After the `PUT` to the presigned URL, `PUT /api/shares/{slug}` with the same asset list refreshes its size and `etag` in the record. Assets in API responses carry `etag` and, once replaced, `updatedAt`.
 * Wherever an asset is declared (`POST /api/shares`, `PUT /api/shares/{slug}`, `POST /api/shares/{slug}/assets`, `PUT /api/shares/{slug}/assets/{name}`) it may carry `"sha256"`, the lowercase hex SHA-256 of its bytes. The service stores and echoes it, computes it itself for content it writes (MCP `upload_file`, `update_file`), and drops it when a presigned overwrite changes the bytes without restating it, so a digest in the record always describes the current content. Callers use it to know whether bytes are already published.
 
@@ -347,6 +347,35 @@ Then `/mcp auth share` inside the CLI. Or with the static token and no browser:
 
 ---
 
+## Owner's panel (`/admin`)
+
+A page to see everything that is published and to upload, replace and delete it from a browser. It is **off unless configured**: without `ADMIN_SESSION_SECRET`, everything under `/admin` answers `404`.
+
+**It shares no credential with the other doors.** You log in with a passkey only. The MCP passphrase, the MCP tokens and `SHARE_API_TOKEN` do not open the panel, and its session is worth nothing at `/mcp` or `/api`.
+
+### Set it up
+
+1. Set `ADMIN_SESSION_SECRET` (`openssl rand -base64 48`) and deploy.
+2. Open `$SHARE_BASE_URL/admin/setup`, create a passkey and copy the value it prints. The page only shows a public key and changes nothing: whoever cannot edit the environment cannot let themselves in.
+3. Set `ADMIN_PASSKEYS` to that value and deploy again. `/admin` now answers, and `/admin/setup` asks for a session.
+
+To add a passkey, log in, open `/admin/setup` and replace the variable with the new value, which includes the ones already there. To remove one, delete its entry: its sessions end with it. If you lose them all, empty `ADMIN_PASSKEYS` and start from step 2.
+
+Set both variables for the Production environment only. A passkey belongs to the host of `SHARE_BASE_URL`, so it does not work on preview deployments.
+
+### How it is protected
+
+* **Sessions** last one hour, in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Nothing is stored, so logging out forgets the cookie in that browser; to end every session at once, rotate `ADMIN_SESSION_SECRET`.
+* **Deleting, overwriting a file and replacing a page** need a passkey signature for that one action, on top of the session. The server checks it, and it is good for two minutes.
+* **Writes** must come from the panel's own page: `Origin` has to be exactly `$SHARE_BASE_URL`, because `SameSite` alone lets sibling subdomains through.
+* **Scripts** run only with the nonce of each response. `'self'` is not allowed, since uploaded files are served from the same origin.
+* **Files** go from the browser to the store through presigned URLs, as everywhere else. A file replaced in place keeps its name and content type.
+* **Every login and write** is logged with the name of the passkey, never with content.
+
+What it cannot do: the passkey's signature counter is not checked (there is nowhere to keep it), and whoever takes over the application itself, or the MCP passphrase, still reaches every share without the panel.
+
+---
+
 ## Local Development & Testing
 
 ```bash
@@ -379,6 +408,8 @@ npm run build
    | `SHARE_BASE_URL` | yes | Canonical base URL of the deployment, e.g. `https://share.example.com`. |
    | `MCP_OAUTH_SECRET` | for `/mcp` | Signs every OAuth artefact. 32+ characters. |
    | `MCP_LOGIN_PASSPHRASE_HASH` | for `/mcp` | `npm run passphrase:hash` output. |
+   | `ADMIN_SESSION_SECRET` | for `/admin` | Signs the panel's sessions. 32+ characters, not reused. |
+   | `ADMIN_PASSKEYS` | for `/admin` | Public keys printed by `/admin/setup`. |
 
    The optional MCP settings are listed in `.env.example` and in [MCP server](#mcp-server).
 4. **Point `SHARE_BASE_URL` at the domain you will actually share.** Add the custom domain first (**Settings → Domains**), then set the variable to it. Published links, `og:` tags and the OAuth metadata are all built from it, so changing it later invalidates links already handed out.
