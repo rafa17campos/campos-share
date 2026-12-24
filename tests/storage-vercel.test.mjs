@@ -42,8 +42,14 @@ async function fakeBlob() {
     const url = new URL(req.url, 'http://local');
 
     if (host === 'blob-api.test' && req.method === 'GET') {
-      counts.head++;
       const pathname = url.searchParams.get('url');
+      if (pathname === null) {
+        // A listing, two blobs per page.
+        const from = Number(url.searchParams.get('cursor') ?? 0);
+        const all = [...blobs].filter(([name]) => name.startsWith(url.searchParams.get('prefix') ?? '')).map(([name, blob]) => ({ url: `https://${STORE}.private.blob.vercel-storage.com/${name}`, downloadUrl: '', pathname: name, size: blob.data.length, uploadedAt: new Date().toISOString(), etag: blob.etag }));
+        return json(res, 200, { blobs: all.slice(from, from + 2), hasMore: from + 2 < all.length, cursor: String(from + 2) });
+      }
+      counts.head++;
       const blob = blobs.get(pathname);
       if (!blob) return json(res, 404, { error: { code: 'not_found', message: 'The requested blob does not exist' } });
       return json(res, 200, {
@@ -211,6 +217,28 @@ test('a create-only save refuses a slug that has a record, and recognises its ow
   faults.loseNextPutAnswer = true;
   await storage.saveMeta('dos', { ...meta, slug: 'dos' }, { ifAbsent: true });
   assert.equal((await storage.getMeta('dos')).title, 'primero');
+});
+
+test('the size of every page comes from the listing, whatever its length', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  for (const [i, slug] of ['uno', 'dos', 'tres'].entries()) {
+    await storage.putAsset(slug, '__page.html', 'x'.repeat(i + 1), 'text/html');
+    await storage.putAsset(slug, 'otro.txt', 'xxxxxxxx', 'text/plain');
+  }
+  assert.deepEqual([...(await storage.sizesOf('__page.html'))], [['uno', 1], ['dos', 2], ['tres', 3]]);
+  assert.equal(fake.counts.head, 0, 'no request per page');
+});
+
+test('deleting a share deletes all of it and nothing of the ones that start like it', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  for (const path of ['uno/a.txt', 'uno/b.txt', 'uno/c/d.txt', 'uno-dos/a.txt', 'dos/uno/a.txt']) {
+    const [slug, ...name] = path.split('/');
+    await storage.putAsset(slug, name.join('/'), 'x', 'text/plain');
+  }
+  await storage.deleteShare('uno');
+  assert.deepEqual([...fake.blobs.keys()], ['uno-dos/a.txt', 'dos/uno/a.txt']);
 });
 
 test('a create-only file whose answer got lost is stored, not refused; another one is refused', async () => {
