@@ -346,8 +346,10 @@ export async function createShare(
   // this one: left in place it would serve somebody else's page, or none.
   if (validated.kind === 'uploaded' && validated.html) {
     const takeBack = async () => {
-      const now = await storage.getMeta(slug).catch(() => null);
-      if (now?.rev === rev) await storage.deleteShare(slug).catch(() => undefined);
+      // Only the record, and only unchanged: a replacement may be landing at this very moment. The
+      // page left behind is not served without one, and the next publication writes over it.
+      const now = await storage.readMeta(slug).catch(() => null);
+      if (now?.meta.rev === rev) await storage.deleteAssetAt(slug, '__meta.json', now.etag).catch(() => undefined);
     };
     let stored: boolean;
     try {
