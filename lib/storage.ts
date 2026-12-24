@@ -215,6 +215,8 @@ export interface StorageProvider {
   createUploadTokens(slug: string, files: UploadRequestFile[]): Promise<UploadTokensResult>;
   deleteShare(slug: string): Promise<void>;
   deleteBlobs(urls: string[]): Promise<void>;
+  /** Deletes one file only while it still carries `etag`; does nothing once somebody else wrote it. */
+  deleteAssetAt(slug: string, filename: string, etag: string): Promise<void>;
   /** Every share's record, or only those whose slug starts with `slugPrefix`, filtered before any record is read. */
   listAllShares(slugPrefix?: string): Promise<ShareMeta[]>;
   /** Size in bytes of the file called `filename` in every share that has one, by slug, from a listing alone. */
@@ -351,10 +353,15 @@ export class VercelBlobStorage implements StorageProvider {
         throw new AssetConflictError(slug, filename);
       }
       // Blob has no dedicated error for a create-only put onto an existing pathname (the SDK reports
-      // it as an unknown error), so ask the store: if the file exists now, somebody else created it.
+      // it as an unknown error), so ask the store. The SDK retries, so a file with these very bytes
+      // is this write, whose answer got lost; any other was created by somebody else.
       if (options.ifAbsent) {
-        const now = await this.headAsset(slug, filename).catch(() => null);
-        if (now?.exists) throw new AssetConflictError(slug, filename);
+        const now = await this.readForUpdate(assetPath).catch(() => null);
+        if (now) {
+          const bytes = Buffer.from(body);
+          if (!bytes.equals(now.data)) throw new AssetConflictError(slug, filename);
+          return { url: assetPath, size: bytes.length, etag: now.etag };
+        }
       }
       throw err;
     }
@@ -449,6 +456,15 @@ export class VercelBlobStorage implements StorageProvider {
   async deleteBlobs(urls: string[]): Promise<void> {
     if (urls.length === 0) return;
     await del(urls, { token: this.token });
+  }
+
+  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<void> {
+    try {
+      await del(`${slug}/${filename}`, { token: this.token, ifMatch: etag });
+    } catch (err: unknown) {
+      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') return;
+      throw err;
+    }
   }
 
   async deleteShare(slug: string): Promise<void> {
@@ -725,6 +741,11 @@ export class MemoryStorage implements StorageProvider {
         }
       }
     }
+  }
+
+  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<void> {
+    const current = this.blobs.get(`${slug}/${filename}`);
+    if (current && memoryEtag(current.data) === etag) this.blobs.delete(`${slug}/${filename}`);
   }
 
   async deleteShare(slug: string): Promise<void> {

@@ -32,6 +32,7 @@ import {
   replaceAssetContent,
   replaceShare,
   syncAssetFromStorage,
+  toShareDetail,
 } from '../lib/shares.ts';
 import { isValidContentType, servingOf } from '../lib/contentType.ts';
 
@@ -272,7 +273,7 @@ test('only types known to be harmless are served outside the sandbox', () => {
 test('a file name cannot climb out of its share or be cut short once it is in a URL', async () => {
   const storage = new MemoryStorage();
   setStorageForTesting(storage);
-  for (const name of ['%2E%2E/otra/%5F%5Fmeta.json', '../otra/a.txt', 'a%2Fb.txt', 'a?b.txt', 'a#b.txt', './a.txt', 'a//b.txt', 'a\\b.txt', 'a\nb.txt', '\ud800.txt', 'a.txt ', ' a.txt']) {
+  for (const name of ['%2E%2E/otra/%5F%5Fmeta.json', '../otra/a.txt', 'a%2Fb.txt', 'a?b.txt', 'a#b.txt', './a.txt', 'a//b.txt', 'a\\b.txt', 'a\nb.txt', '\ud800.txt', 'a.txt ']) {
     await storage.putAsset('carpeta', name, 'x', 'text/plain');
     const asset = { name, contentType: 'text/plain' };
     assert.equal((await createShare(storage, 'carpeta', { title: 'C', lang: 'es', kind: 'generated', assets: [asset] })).status, 400, name);
@@ -286,7 +287,7 @@ test('a file name cannot climb out of its share or be cut short once it is in a 
     assert.equal(gone.status, 200, name);
     assert.equal(await storage.getMeta('vieja'), null);
   }
-  for (const name of ['Informe final (v2).pdf', 'año.txt', 'fotos/1.png']) assert.ok(isValidAssetName(name), name);
+  for (const name of ['Informe final (v2).pdf', 'año.txt', 'fotos/1.png', ' informe.pdf']) assert.ok(isValidAssetName(name), name);
 });
 
 test('malformed or repeated files are a rejection, not a crash', async () => {
@@ -375,4 +376,51 @@ test('a content type that could not be sent as a header is refused', () => {
     assert.ok(isValidContentType(type), type);
     new Response('', { headers: { 'content-type': servingOf(type).contentType } });
   }
+});
+
+test('a publication never ends up serving the page of an older one, nor none', async () => {
+  const page = (title) => ({ title, lang: 'es', kind: 'uploaded', html: `<p>${title}</p>` });
+  const stateOf = async (storage) => {
+    const asset = await storage.getAsset('pagina', '__page.html');
+    return [(await storage.getMeta('pagina'))?.title, asset && (await new Response(asset.stream).text())];
+  };
+  // Runs `before` once, right before the page called `title` is written.
+  const around = (title, before) => {
+    const storage = new MemoryStorage();
+    const { putAsset } = storage;
+    storage.putAsset = async (...args) => {
+      if (before && args[2] === `<p>${title}</p>`) {
+        const run = before;
+        before = undefined;
+        await run(storage, putAsset.bind(storage));
+      }
+      return putAsset.apply(storage, args);
+    };
+    return storage;
+  };
+
+  // The page of a share deleted meanwhile arrives late, after the second one claimed the name.
+  let storage = around('segunda', (_, put) => put('pagina', '__page.html', '<p>privada</p>', 'text/html'));
+  assert.equal((await createShare(storage, 'pagina', page('segunda'))).status, 409);
+  assert.deepEqual(await stateOf(storage), [undefined, null], 'the older page is not left published');
+
+  // Somebody replaces the share before its first page is written: their page stays.
+  storage = around('primera', (s, put) => {
+    s.putAsset = put;
+    return replaceShare(s, 'pagina', page('reemplazo'));
+  });
+  assert.ok((await createShare(storage, 'pagina', page('primera'))).created);
+  assert.deepEqual(await stateOf(storage), ['reemplazo', '<p>reemplazo</p>']);
+
+  // A deletion still going on takes away the leftover page this one was going to write over.
+  storage = around('nueva', (s) => s.deleteBlobs(['pagina/__page.html']));
+  await storage.putAsset('pagina', '__page.html', 'resto', 'text/html');
+  assert.ok((await createShare(storage, 'pagina', page('nueva'))).created);
+  assert.deepEqual(await stateOf(storage), ['nueva', '<p>nueva</p>']);
+});
+
+test('a record with a name that has no URL does not break the listing', async () => {
+  const storage = new MemoryStorage();
+  await seed(storage, 'rota', [['\ud800.txt', 'x', 'text/plain']]);
+  assert.equal(toShareDetail(await storage.getMeta('rota')).assets.length, 1);
 });
