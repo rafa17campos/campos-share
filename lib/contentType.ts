@@ -7,12 +7,13 @@
  */
 
 const TOKEN = "[A-Za-z0-9!#$&^_.+-]+";
-const SINGLE_TYPE = new RegExp(`^${TOKEN}/${TOKEN}(\\s*;\\s*${TOKEN}=(${TOKEN}|"[^",;\\\\\\x00-\\x1f]*"))*$`);
+const SINGLE_TYPE = new RegExp(`^${TOKEN}/${TOKEN}([ \\t]*;[ \\t]*${TOKEN}=(${TOKEN}|"[^",;\\\\\\x00-\\x1f\\x7f-\\uffff]*"))*[ \\t]*;?$`);
 const MAX_LENGTH = 200;
 
 /**
  * Exactly one `type/subtype`, with optional parameters. A list is refused because browsers read
- * `image/png, text/html` as HTML while anything that looks at its beginning sees a picture.
+ * `image/png, text/html` as HTML while anything that looks at its beginning sees a picture. Printable
+ * ASCII only, since it goes in a header.
  */
 export function isValidContentType(value: unknown): value is string {
   return typeof value === 'string' && value.length <= MAX_LENGTH && SINGLE_TYPE.test(value.trim());
