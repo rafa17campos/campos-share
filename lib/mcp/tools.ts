@@ -382,7 +382,8 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             assets: [asset],
           });
       if (isRejection(result)) {
-        await storage.deleteBlobs([`${slug}/${args.filename}`]).catch(() => undefined);
+        // On a conflict somebody else took the name meanwhile, and the file may be theirs by now.
+        if (result.status !== 409) await storage.deleteBlobs([`${slug}/${args.filename}`]).catch(() => undefined);
         return failRejection(result);
       }
 

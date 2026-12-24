@@ -15,6 +15,7 @@ import {
   type ShareAsset,
   type StorageProvider,
 } from './storage.ts';
+import { isValidContentType } from './contentType.ts';
 
 export const SLUG_REGEX = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
@@ -105,6 +106,45 @@ export function rejectionResponse(rejection: ShareInputRejection): Response {
   });
 }
 
+/** Whether an asset name can be stored and served: no traversal, no absolute path, no reserved segment. */
+export function isValidAssetName(name: unknown): name is string {
+  if (typeof name !== 'string' || name.length === 0 || name.length > 255) return false;
+  // The store's SDK puts the name in a URL as it is, where `%2E%2E` climbs into another share and
+  // `?` and `#` cut the name short.
+  if (/[\\%?#\x00-\x1f]/.test(name)) return false;
+  if (name.split('/').some((segment) => segment === '' || segment === '.' || segment.includes('..'))) return false;
+  return !isReservedAssetName(name);
+}
+
+/** A file as callers declare it, once `rejectFile` let it through. */
+export type DeclaredFile = { name: string; originalName?: string; contentType: string; sha256?: string };
+
+/** Why a declared file cannot be stored, or null. Every way of adding a file asks here. */
+export function rejectFile(file: unknown): ShareInputRejection | null {
+  const { name, contentType, originalName } = (file ?? {}) as Record<string, unknown>;
+  if (!name || typeof name !== 'string' || !contentType || typeof contentType !== 'string') {
+    return { error: 'Each file must specify a valid "name" and "contentType"', status: 400 };
+  }
+  if (isReservedAssetName(name)) {
+    return {
+      error: `Asset name "${name}" contains a reserved prefix ("__"). File segments starting with "__" are reserved.`,
+      status: 400,
+    };
+  }
+  if (!isValidAssetName(name)) {
+    return { error: `Asset name "${name}" is not a valid file name; it cannot contain ".." or any of \\ % ? #`, status: 400 };
+  }
+  if (originalName !== undefined && originalName !== null && typeof originalName !== 'string') {
+    return { error: `File "${name}" has an "originalName" that is not a string`, status: 400 };
+  }
+  return rejectContentType(contentType);
+}
+
+export function rejectContentType(contentType: string): ShareInputRejection | null {
+  if (isValidContentType(contentType)) return null;
+  return { error: `"${contentType}" is not a content type. Send a single "type/subtype", with parameters if needed`, status: 400 };
+}
+
 export async function validateShareInput(
   slug: string,
   body: ShareInputBody,
@@ -174,22 +214,13 @@ export async function validateShareInput(
     return { error: 'For kind "generated", at least one asset is required', status: 400 };
   }
 
+  const names = new Set<string>();
   const resolved: ShareAsset[] = [];
-  for (const asset of assets) {
-    if (
-      !asset.name ||
-      typeof asset.name !== 'string' ||
-      !asset.contentType ||
-      typeof asset.contentType !== 'string'
-    ) {
-      return { error: 'Each asset must specify "name" and "contentType"', status: 400 };
-    }
-    if (isReservedAssetName(asset.name)) {
-      return {
-        error: `Asset name "${asset.name}" contains a reserved prefix ("__"). File segments starting with "__" are reserved.`,
-        status: 400,
-      };
-    }
+  for (const asset of assets as DeclaredFile[]) {
+    const refused = rejectFile(asset);
+    if (refused) return refused;
+    if (names.has(asset.name)) return { error: `Asset "${asset.name}" is declared twice`, status: 400 };
+    names.add(asset.name);
     const sha256 = readSha256(asset.sha256);
     if (typeof sha256 === 'object') return sha256;
     const head = await storage.headAsset(slug, asset.name);

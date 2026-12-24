@@ -26,6 +26,7 @@ const TOKEN = `vercel_blob_rw_${STORE}_secret`;
  */
 async function fakeBlob() {
   const blobs = new Map();
+  const faults = { loseNextPutAnswer: false };
   const counts = { head: 0, get: 0, put: 0, conflicts: 0 };
   const etagOf = (data) => `"${createHash('md5').update(data).digest('hex')}"`;
   const json = (res, status, body) => {
@@ -71,6 +72,10 @@ async function fakeBlob() {
       }
       const blob = { data: body, contentType: req.headers['x-content-type'] || 'application/octet-stream', etag: etagOf(body) };
       blobs.set(pathname, blob);
+      if (faults.loseNextPutAnswer) {
+        faults.loseNextPutAnswer = false;
+        return json(res, 400, { error: { code: 'bad_request', message: 'This blob already exists' } });
+      }
       return json(res, 200, { url: '', downloadUrl: '', pathname, contentType: blob.contentType, contentDisposition: '', etag: blob.etag });
     }
     if (host === `${STORE}.private.blob.vercel-storage.com` && req.method === 'GET') {
@@ -111,7 +116,7 @@ async function fakeBlob() {
     await dispatcher.close();
     await new Promise((resolve) => server.close(resolve));
   };
-  return { dispatcher, blobs, counts, close };
+  return { dispatcher, blobs, counts, faults, close };
 }
 
 let previous;
@@ -192,4 +197,18 @@ test('assets are downloaded uncompressed, so their size and ETag are the blob\'s
   const read = await storage.getAsset('docs', 'nota.md');
   assert.equal(read.size, Buffer.byteLength(body), 'Content-Length is the real size');
   assert.equal(await new Response(read.stream).text(), body);
+});
+
+test('a create-only save refuses a slug that has a record, and recognises its own after a retry', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  const meta = { slug: 'uno', title: 'primero', lang: 'es', createdAt: '2026-12-24T00:00:00.000Z', kind: 'uploaded', assets: [] };
+  await storage.saveMeta('uno', meta, { ifAbsent: true });
+  await assert.rejects(storage.saveMeta('uno', { ...meta, title: 'segundo' }, { ifAbsent: true }), MetaConflictError);
+  assert.equal((await storage.getMeta('uno')).title, 'primero');
+
+  // The SDK retries: the first attempt was stored, its answer got lost, the second one says "exists".
+  fake.faults.loseNextPutAnswer = true;
+  await storage.saveMeta('dos', { ...meta, slug: 'dos' }, { ifAbsent: true });
+  assert.equal((await storage.getMeta('dos')).title, 'primero');
 });

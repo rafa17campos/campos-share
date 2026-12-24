@@ -22,8 +22,17 @@ import {
   verifyCode,
   verifyRefreshToken,
 } from '../lib/oauth/tokens.ts';
-import { listShares } from '../lib/shares.ts';
-import { createShare } from '../lib/shares.ts';
+import {
+  appendAssets,
+  createShare,
+  isValidAssetName,
+  issueUploadUrls,
+  listShares,
+  replaceAssetContent,
+  replaceShare,
+  syncAssetFromStorage,
+} from '../lib/shares.ts';
+import { isValidContentType, servingOf } from '../lib/contentType.ts';
 
 const BASE = 'https://share.example.invalid';
 
@@ -209,4 +218,111 @@ test('the sandbox for untrusted content allows forms and modals, never its own o
   for (const never of ['allow-same-origin', 'allow-top-navigation', 'allow-popups-to-escape-sandbox']) {
     assert.ok(!flags.includes(never), never);
   }
+});
+
+/* ------------------------------------------------------------------------------------------ */
+/* Files that pretend to be something else, and two callers creating the same share             */
+/* ------------------------------------------------------------------------------------------ */
+
+const SANDBOX = 'sandbox allow-scripts allow-forms allow-modals';
+const LISTS = ['image/png, text/html', 'image/png,text/html', 'image/png;x=1, text/html', 'image/png;x="a, text/html;"', 'text/html,'];
+
+test('a content type that is not a single type is refused by every way of adding or changing a file', async () => {
+  for (const contentType of [...LISTS, 'png', 'image/', '/png', 'image/png\r\nx: y', `image/${'a'.repeat(300)}`]) {
+    const storage = new MemoryStorage();
+    await storage.putAsset('carpeta', 'a.png', 'x', 'image/png');
+    await storage.putAsset('carpeta', 'b.png', 'x', contentType);
+    const file = { name: 'b.png', contentType, sizeBytes: 1 };
+    const folder = { title: 'C', lang: 'es', kind: 'generated' };
+    assert.equal((await createShare(storage, 'carpeta', { ...folder, assets: [file] })).status, 400, contentType);
+    assert.ok((await createShare(storage, 'carpeta', { ...folder, assets: [{ name: 'a.png', contentType: 'image/png' }] })).created);
+    assert.equal((await issueUploadUrls(storage, 'carpeta', [file])).status, 400, contentType);
+    assert.equal((await appendAssets(storage, 'carpeta', [file])).status, 400, contentType);
+    assert.equal((await replaceShare(storage, 'carpeta', { ...folder, assets: [file] })).status, 400, contentType);
+    assert.equal((await replaceAssetContent(storage, 'carpeta', 'a.png', 'y', contentType)).status, 400, contentType);
+    assert.equal((await syncAssetFromStorage(storage, 'carpeta', 'a.png', { contentType })).status, 400, contentType);
+    assert.equal((await storage.getMeta('carpeta')).assets[0].contentType, 'image/png');
+  }
+  for (const good of ['text/plain; charset=utf-8', 'text/plain;charset="utf-8"', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'image/svg+xml']) {
+    assert.ok(isValidContentType(good), good);
+  }
+});
+
+test('a record that already holds such a type is served as a sandboxed download', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  await seed(storage, 'vieja', LISTS.map((type, i) => [`${i}.png`, '<script>1</script>', type]));
+  for (const i of LISTS.keys()) {
+    const res = await handleStreamAsset(new Request(`${BASE}/vieja/${i}.png`), { params: Promise.resolve({ slug: 'vieja', filename: [`${i}.png`] }) });
+    assert.equal(res.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(res.headers.get('content-security-policy'), SANDBOX);
+  }
+});
+
+test('only types known to be harmless are served outside the sandbox', () => {
+  for (const type of ['image/png', 'IMAGE/JPEG', 'application/pdf', 'audio/mpeg', 'video/mp4; codecs=avc1']) {
+    assert.equal(servingOf(type).sandboxed, false, type);
+  }
+  for (const type of ['text/html', 'image/svg+xml', 'application/xslt+xml', 'video/x+xml', 'text/plain', 'application/unheard-of', 'multipart/x-mixed-replace']) {
+    assert.equal(servingOf(type).sandboxed, true, type);
+  }
+});
+
+test('a file name cannot climb out of its share or be cut short once it is in a URL', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  for (const name of ['%2E%2E/otra/%5F%5Fmeta.json', '../otra/a.txt', 'a%2Fb.txt', 'a?b.txt', 'a#b.txt', './a.txt', 'a//b.txt', 'a\\b.txt', 'a\nb.txt']) {
+    await storage.putAsset('carpeta', name, 'x', 'text/plain');
+    const asset = { name, contentType: 'text/plain' };
+    assert.equal((await createShare(storage, 'carpeta', { title: 'C', lang: 'es', kind: 'generated', assets: [asset] })).status, 400, name);
+    await seed(storage, 'vieja', [[name, 'x', 'text/plain']]);
+    const res = await handleStreamAsset(new Request(`${BASE}/vieja/x`), { params: Promise.resolve({ slug: 'vieja', filename: [name] }) });
+    assert.equal(res.status, 404, name);
+  }
+  for (const name of ['Informe final (v2).pdf', 'año.txt', 'fotos/1.png']) assert.ok(isValidAssetName(name), name);
+});
+
+test('malformed or repeated files are a rejection, not a crash', async () => {
+  const storage = new MemoryStorage();
+  await storage.putAsset('carpeta', 'a.txt', 'x', 'text/plain');
+  const file = { name: 'a.txt', contentType: 'text/plain' };
+  const folder = { title: 'C', lang: 'es', kind: 'generated' };
+  for (const assets of [[null], ['a.txt'], [{ ...file, originalName: { x: 1 } }], [file, file]]) {
+    assert.equal((await createShare(storage, 'carpeta', { ...folder, assets })).status, 400, JSON.stringify(assets));
+  }
+});
+
+test('of two callers creating the same share, one gets a conflict and changes nothing', async () => {
+  // The slow one has checked that the slug is free and is still looking at its files.
+  class Slow extends MemoryStorage {
+    async headAsset(...args) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return super.headAsset(...args);
+    }
+  }
+  const storage = new Slow();
+  await storage.putAsset('informe', 'x.txt', 'x', 'text/plain');
+  const slow = createShare(storage, 'informe', { title: 'Lenta', lang: 'es', kind: 'generated', assets: [{ name: 'x.txt', contentType: 'text/plain' }] });
+  assert.ok((await createShare(storage, 'informe', { title: 'Rápida', lang: 'es', kind: 'uploaded', html: '<p>uno</p>' })).created);
+  assert.equal((await slow).status, 409);
+  assert.equal((await storage.getMeta('informe')).title, 'Rápida');
+
+  const pages = await Promise.all(
+    ['uno', 'dos', 'tres'].map((title) => createShare(storage, 'pagina', { title, lang: 'es', kind: 'uploaded', html: title }))
+  );
+  const winner = pages.filter((p) => p.created);
+  assert.equal(winner.length, 1);
+  const html = await new Response((await storage.getAsset('pagina', '__page.html')).stream).text();
+  assert.equal(html, winner[0].meta.title, 'the page is the one of the record');
+});
+
+test('a page that cannot be stored leaves no share behind', async () => {
+  class Broken extends MemoryStorage {
+    async putAsset() {
+      throw new Error('store down');
+    }
+  }
+  const storage = new Broken();
+  await assert.rejects(createShare(storage, 'pagina', { title: 'T', lang: 'es', kind: 'uploaded', html: 'x' }), /store down/);
+  assert.equal(await storage.getMeta('pagina'), null);
 });
