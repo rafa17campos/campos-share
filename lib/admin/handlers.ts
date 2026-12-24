@@ -150,10 +150,12 @@ async function passkeyOptions(request: Request, session: AdminSession | null): P
     return json({ challenge, rpId, allow: [] }, 200, [setCookie]);
   }
   if (!session) return unauthorized();
-  const { action } = body;
+  const { action, state } = body;
   const slug = typeof action === 'string' && action.length <= 512 ? slugOfAction(action) : null;
   if (typeof action !== 'string' || !slug) return refuse(400, 'invalid', 'Field "action" does not name an action');
-  const state = await stateOf(slug);
+  if (typeof state !== 'string') return refuse(400, 'invalid', 'Field "state" is required, as the share was read with');
+  // What gets signed is what the owner was looking at, not whatever is there by now.
+  if (state !== (await stateOf(slug))) return refuse(409, 'stale', `Share "${slug}" changed since it was read`);
   const { challenge, setCookie } = await createChallenge({ action, sid: session.id, state });
   return json({ challenge, rpId, allow: getAdminPasskeys().map((p) => p.id) }, 200, [setCookie]);
 }
@@ -162,6 +164,7 @@ async function passkeyOptions(request: Request, session: AdminSession | null): P
 async function passkeyVerify(request: Request, session: AdminSession | null): Promise<Response> {
   const address = clientAddress(request);
   if (address !== 'unknown' && !session && !adminLoginLimiter.hit(address).allowed) {
+    log('passkey', null, 429);
     return refuse(429, 'too-many-attempts', 'Too many attempts');
   }
   const spent = clearCookie(CHALLENGE_COOKIE);
@@ -179,7 +182,10 @@ async function passkeyVerify(request: Request, session: AdminSession | null): Pr
     log('login', passkey, 200);
     return json({}, 200, [spent, await createSessionCookie(passkey)]);
   }
-  if (session?.id !== pending.purpose.sid) return unauthorized([spent]);
+  if (session?.id !== pending.purpose.sid) {
+    log('passkey', passkey, 401);
+    return unauthorized([spent]);
+  }
   return json({ confirmation: await createConfirmation(pending.purpose, passkey, pending.expiresAt) }, 200, [spent]);
 }
 
@@ -191,7 +197,10 @@ function slugOfAction(action: string): string | null {
 
 /** Changes with every write to the share (`rev`), and when it is deleted and published again. */
 async function stateOf(slug: string): Promise<string> {
-  const meta = await getStorage().getMeta(slug);
+  return stateOfRecord(await getStorage().getMeta(slug));
+}
+
+function stateOfRecord(meta: ShareMeta | null): string {
   return meta ? `${meta.createdAt} ${meta.rev ?? ''}` : '';
 }
 
@@ -206,7 +215,10 @@ async function confirmed(
   const passkey = slug
     ? await readConfirmation(request.headers.get(CONFIRMATION_HEADER), { action, sid: session.id, state: await stateOf(slug) })
     : null;
-  if (!passkey) return refuse(403, 'unconfirmed', `Confirm "${action}" with a passkey`);
+  if (!passkey) {
+    log(action, session.passkey, 403);
+    return refuse(403, 'unconfirmed', `Confirm "${action}" with a passkey`);
+  }
   return logged(action, passkey, then);
 }
 
@@ -241,12 +253,12 @@ async function listForPanel(storage: StorageProvider): Promise<Response> {
   );
 }
 
-/** One share as it is now, with the version of its page to hand back when replacing it. */
+/** One share as it is now, with what has to be handed back to replace its page or destroy any of it. */
 async function readForPanel(storage: StorageProvider, slug: string): Promise<Response> {
   const meta: ShareMeta | null = await storage.getMeta(slug);
   if (!meta) return unknownRoute();
   const page = meta.kind === 'uploaded' ? await storage.headAsset(slug, PAGE_ASSET_NAME) : null;
-  return json({ ...toShareDetail(meta), pageVersion: page ? contentVersion(page.etag) : null });
+  return json({ ...toShareDetail(meta), state: stateOfRecord(meta), pageVersion: page ? contentVersion(page.etag) : null });
 }
 
 const written = (result: ShareWriteResult | { meta: ShareMeta } | ShareInputRejection, status = 200) =>
@@ -340,5 +352,11 @@ async function uploads(
   };
   if (!files.some((f) => f.overwrite)) return logged(`upload-files:${slug}`, session.passkey, issue);
   if (files.length > 1) return refuse(400, 'invalid', 'Files are overwritten one at a time');
-  return confirmed(request, session, `overwrite-file:${slug}/${files[0].name}`, issue);
+  const [{ name }] = files;
+  return confirmed(request, session, `overwrite-file:${slug}/${name}`, async () => {
+    // Bytes stored for a file the share no longer has would belong to nothing and block its name.
+    const meta = await storage.getMeta(slug);
+    if (!meta?.assets.some((a) => a.name === name)) return unknownRoute();
+    return issue();
+  });
 }

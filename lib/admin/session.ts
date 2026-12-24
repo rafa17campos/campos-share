@@ -26,9 +26,9 @@ export const CHALLENGE_COOKIE = '__Host-share-admin-challenge';
 export type AdminSession = { id: string; passkey: AdminPasskey };
 
 /**
- * What a challenge confirms: `action`, within session `sid`, on the share as it was then. `state`
- * changes with every write to the share, so a confirmation cannot be used twice, nor on something
- * published later under the same name.
+ * What a challenge confirms: `action`, within session `sid`, on the share in the `state` the owner was
+ * shown. That changes with every write to the share, so what was signed for one version of it does
+ * nothing to the next, nor to something published later under the same name.
  */
 export type ConfirmationScope = { action: string; sid: string; state: string };
 

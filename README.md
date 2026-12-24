@@ -369,12 +369,12 @@ Set both variables for the Production environment only. A passkey belongs to the
 ### How it is protected
 
 * **Sessions** last one hour, in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Nothing is stored, so logging out forgets the cookie in that browser; to end every session at once, rotate `ADMIN_SESSION_SECRET` and deploy.
-* **Deleting, overwriting a file and replacing a page** need a passkey signature for that one action, on top of the session. The server checks it. It ends two minutes after it was asked for, and as soon as the share changes, so it cannot be used twice or on something published later under the same name. The exception is overwriting a file: what the signature gives is an upload URL to that one file, and the store accepts it for 15 minutes.
-* **Replacing a page** sends only what you edited, and is refused if the page changed after you opened the dialog.
+* **Deleting, overwriting a file and replacing a page** need a passkey signature for that one action, on top of the session. The server checks it. It is for the share as the panel showed it: if it changed meanwhile, nothing is signed and nothing is done. It ends two minutes after it was asked for and with the next change to the share, so it does not work on something published later under the same name. The exception is overwriting a file: what the signature gives is an upload URL to that one file, and the store accepts it for 15 minutes.
+* **Replacing a page** sends only what you edited.
 * **Writes** must come from the panel's own page: `Origin` has to be exactly `$SHARE_BASE_URL`, because `SameSite` alone lets sibling subdomains through.
 * **Scripts** run only with the nonce of each response. `'self'` is not allowed, since uploaded files are served from the same origin.
 * **Files** go from the browser to the store through presigned URLs, as everywhere else. A file replaced in place keeps its name and content type.
-* **Every login and write** is logged with the passkey that signed it and the status it ended with, never with content. A file uploaded straight to the store shows as the request for its URL.
+* **Every login and write**, refused ones included, is logged with the passkey behind it and the status it ended with, never with content. A file uploaded straight to the store shows as the request for its URL.
 
 What it cannot do: a stolen session cannot delete or replace anything, but for up to an hour it can read the list and publish or add files in your name. The passkey's signature counter is not checked (there is nowhere to keep it), and whoever takes over the application itself, or the MCP passphrase, still reaches every share without the panel.
 

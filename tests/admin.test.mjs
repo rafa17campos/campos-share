@@ -97,15 +97,21 @@ class Browser {
     return res;
   }
 
-  async prove(passkey, action, change) {
-    const options = await this.send('POST', '/admin/api/passkey/options', action ? { action } : {});
+  /** Signs a login, or `action` on the share in `state` (as it is now unless given). */
+  async prove(passkey, action, change, state) {
+    const body = action ? { action, state: state ?? (await this.read(action.split(/[:/]/)[1])).state ?? '' } : {};
+    const options = await this.send('POST', '/admin/api/passkey/options', body);
     const { challenge } = await options.json();
     return this.send('POST', '/admin/api/passkey/verify', signWith(passkey, challenge, change));
   }
 
-  /** The version of the page as the panel reads it before replacing it. */
+  /** A share as the panel reads it before showing a dialog about it. */
+  async read(slug) {
+    return (await this.send('GET', `/admin/api/shares/${slug}`)).json();
+  }
+
   async versionOf(slug) {
-    return (await (await this.send('GET', `/admin/api/shares/${slug}`)).json()).pageVersion;
+    return (await this.read(slug)).pageVersion;
   }
 
   async confirm(action, passkey = owner) {
@@ -280,7 +286,8 @@ test('nothing past the login answers without a session', async () => {
     ['PUT', '/admin/api/shares/carpeta/assets/a.txt', {}],
     ['DELETE', '/admin/api/shares/carpeta/assets/a.txt'],
     ['POST', '/admin/api/logout', {}],
-    ['POST', '/admin/api/passkey/options', { action: 'delete-share:pagina' }],
+    ['POST', '/admin/api/passkey/options', { action: 'delete-share:pagina', state: '' }],
+    ['GET', '/admin/api/shares/pagina'],
     ['GET', '/admin/api/whatever'],
   ]) {
     assert.equal((await new Browser().send(method, path, body)).status, 401, `${method} ${path}`);
@@ -386,6 +393,7 @@ test('the list has every share with its size, and never a password hash', async 
   const storage = configure();
   await seedPage(storage, 'pagina', { password: 'una contraseña', expiresAt: '2020-01-01T00:00:00Z' });
   await seedFolder(storage);
+  storage.headAsset = async () => assert.fail('the list must not ask for one file per share');
   const text = await (await (await loggedIn()).send('GET', '/admin/api/shares')).text();
   assert.doesNotMatch(text, /passwordHash|scrypt/);
   const list = JSON.parse(text);
@@ -529,6 +537,10 @@ test('replacing a page changes only what was sent, on the record as it is now', 
   const { title, description, lang, ...meta } = await storage.getMeta('pagina');
   assert.deepEqual([title, description, lang, meta.expiresAt], ['Cambiado', 'Una', 'pt', expiresAt]);
 
+  assert.equal((await send({ html: '<p>dos</p>', version: await browser.versionOf('pagina'), title: 'Otro', description: null, lang: 'es' })).status, 200);
+  const edited = await storage.getMeta('pagina');
+  assert.deepEqual([edited.title, edited.description, edited.lang, edited.expiresAt], ['Otro', undefined, 'es', expiresAt], 'what was sent is saved');
+
   const stale = await send({ html: '<p>tres</p>', version });
   assert.equal(stale.status, 412, 'the page is not the one that was read');
   assert.equal((await stale.json()).code, 'stale');
@@ -566,11 +578,56 @@ test('a confirmation dies with the share as it was: used once, and not on what i
   assert.equal((await send('<p>tres</p>')).status, 403);
 });
 
+test('a page written while another replacement checks its version is not overwritten', async () => {
+  const storage = configure();
+  await seedPage(storage);
+  const browser = await loggedIn();
+  const version = await browser.versionOf('pagina');
+  const headers = await browser.confirm('replace-page:pagina');
+  const { headAsset } = storage;
+  storage.headAsset = async (...args) => {
+    storage.headAsset = headAsset;
+    const head = await headAsset.apply(storage, args);
+    await storage.putAsset('pagina', '__page.html', '<p>de otro</p>', 'text/html');
+    return head;
+  };
+  assert.equal((await browser.send('PUT', '/admin/api/shares/pagina', { html: '<p>dos</p>', version }, headers)).status, 412);
+  assert.equal(await pageText(storage, 'pagina'), '<p>de otro</p>');
+});
+
+test('what gets signed is the share the owner was shown, not whatever is there by then', async () => {
+  const storage = configure();
+  await seedFolder(storage, 'carpeta', ['a.txt']);
+  const browser = await loggedIn();
+  const { state } = await browser.read('carpeta');
+  await storage.putAsset('carpeta', 'b.txt', 'b', 'text/plain');
+  assert.ok(!isRejection(await appendAssets(storage, 'carpeta', [{ name: 'b.txt', contentType: 'text/plain' }])));
+  const refused = await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:carpeta', state });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).code, 'stale');
+  assert.equal((await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:carpeta' })).status, 400, 'a state is required');
+
+  // Deleted and published again under the same name.
+  const before = (await browser.read('carpeta')).state;
+  await storage.deleteShare('carpeta');
+  await seedPage(storage, 'carpeta');
+  assert.equal((await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:carpeta', state: before })).status, 409);
+});
+
+test('a file that is gone cannot be overwritten, which would leave bytes that block its name', async () => {
+  const storage = configure();
+  await seedFolder(storage);
+  const browser = await loggedIn();
+  const body = { slug: 'carpeta', files: [{ name: 'z.txt', contentType: 'text/plain', sizeBytes: 1, overwrite: true }] };
+  assert.equal((await browser.send('POST', '/admin/api/uploads', body, await browser.confirm('overwrite-file:carpeta/z.txt'))).status, 404);
+});
+
 test('a confirmation ends with its challenge, however late it was signed', async (t) => {
   const storage = configure();
   await seedPage(storage);
   const browser = await loggedIn();
-  const { challenge } = await (await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:pagina' })).json();
+  const { state } = await browser.read('pagina');
+  const { challenge } = await (await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:pagina', state })).json();
   const start = Date.now();
   t.mock.timers.enable({ apis: ['Date'], now: start + 110 * 1000 });
   const { confirmation } = await (await browser.send('POST', '/admin/api/passkey/verify', signWith(owner, challenge))).json();
@@ -583,7 +640,8 @@ test('only a signed confirmation confirms: neither the challenge nor the session
   const storage = configure();
   await seedPage(storage);
   const browser = await loggedIn();
-  await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:pagina' });
+  const { state } = await browser.read('pagina');
+  await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:pagina', state });
   for (const token of [browser.cookies.get(CHALLENGE), browser.cookies.get(SESSION)]) {
     const res = await browser.send('DELETE', '/admin/api/shares/pagina', undefined, { 'x-admin-confirmation': token });
     assert.equal(res.status, 403);
@@ -645,13 +703,19 @@ test('every login and write is logged with its passkey and how it ended, and nev
   await browser.send('DELETE', '/admin/api/shares/nueva');
   await browser.send('DELETE', '/admin/api/shares/nueva', undefined, await browser.confirm('delete-share:nueva', phone));
   await browser.send('POST', '/admin/api/uploads', { slug: 'carpeta', files: [{ name: 'c.txt', contentType: 'text/plain', sizeBytes: 1 }] });
+  await storage.putAsset('carpeta', 'c.txt', 'c', 'text/plain');
+  await browser.send('POST', '/admin/api/shares/carpeta/assets', { assets: [{ name: 'c.txt', contentType: 'text/plain' }] });
+  await browser.send('PUT', '/admin/api/shares/carpeta/assets/c.txt', {});
   await browser.prove(stranger);
   assert.deepEqual(logged.map((line) => Object.values(JSON.parse(line))), [
     ['login', 'laptop', 200],
     ['create-share:nueva', 'laptop', 201],
     ['create-share:nueva', 'laptop', 409],
+    ['delete-share:nueva', 'laptop', 403], // no signature: what a stolen session would leave behind
     ['delete-share:nueva', 'phone', 200], // whoever signed it, not whoever logged in
     ['upload-files:carpeta', 'laptop', 200],
+    ['add-files:carpeta', 'laptop', 200],
+    ['sync-file:carpeta/c.txt', 'laptop', 200],
     ['passkey', 'laptop', 401],
   ]);
   assert.doesNotMatch(logged.join(), /privad|secreto/);

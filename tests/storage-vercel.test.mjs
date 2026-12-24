@@ -46,7 +46,7 @@ async function fakeBlob() {
       if (pathname === null) {
         // A listing, two blobs per page.
         const from = Number(url.searchParams.get('cursor') ?? 0);
-        const all = [...blobs].map(([name, blob]) => ({ url: '', downloadUrl: '', pathname: name, size: blob.data.length, uploadedAt: new Date().toISOString(), etag: blob.etag }));
+        const all = [...blobs].filter(([name]) => name.startsWith(url.searchParams.get('prefix') ?? '')).map(([name, blob]) => ({ url: `https://${STORE}.private.blob.vercel-storage.com/${name}`, downloadUrl: '', pathname: name, size: blob.data.length, uploadedAt: new Date().toISOString(), etag: blob.etag }));
         return json(res, 200, { blobs: all.slice(from, from + 2), hasMore: from + 2 < all.length, cursor: String(from + 2) });
       }
       counts.head++;
@@ -63,6 +63,10 @@ async function fakeBlob() {
         uploadedAt: new Date().toISOString(),
         etag: blob.etag,
       });
+    }
+    if (host === 'blob-api.test' && req.method === 'POST' && url.pathname.endsWith('/delete')) {
+      for (const target of JSON.parse(body).urls) blobs.delete(target.replace(/^https:\/\/[^/]+\//, ''));
+      return json(res, 200, {});
     }
     if (host === 'blob-api.test' && req.method === 'PUT') {
       counts.put++;
@@ -218,4 +222,15 @@ test('the size of every page comes from the listing, whatever its length', async
   }
   assert.deepEqual([...(await storage.sizesOf('__page.html'))], [['uno', 1], ['dos', 2], ['tres', 3]]);
   assert.equal(fake.counts.head, 0, 'no request per page');
+});
+
+test('deleting a share deletes all of it and nothing of the ones that start like it', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  for (const path of ['uno/a.txt', 'uno/b.txt', 'uno/c/d.txt', 'uno-dos/a.txt', 'dos/uno/a.txt']) {
+    const [slug, ...name] = path.split('/');
+    await storage.putAsset(slug, name.join('/'), 'x', 'text/plain');
+  }
+  await storage.deleteShare('uno');
+  assert.deepEqual([...fake.blobs.keys()], ['uno-dos/a.txt', 'dos/uno/a.txt']);
 });

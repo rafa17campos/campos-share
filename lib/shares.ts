@@ -1,9 +1,9 @@
 /**
  * lib/shares.ts
  *
- * The one place a share is created, replaced, extended or removed. The HTTP API and the MCP tools
- * are two doors into the same operations, and keeping the operations here means a rule such as
- * "a share cannot be created under a reserved slug" holds behind both doors.
+ * The one place a share is created, replaced, extended or removed. The HTTP API, the MCP tools and
+ * the owner's panel are doors into the same operations, and keeping the operations here means a rule
+ * such as "a share cannot be created under a reserved slug" holds behind all of them.
  *
  * Every function takes the storage it works on rather than reaching for the global, so a test can
  * hand it a MemoryStorage and the HTTP routes can hand it the real one.

@@ -7,6 +7,7 @@ import { isValidAssetName } from '../lib/shares.ts';
 
 globalThis.document ??= { documentElement: {} }; // messages.js sets the page's language when it loads
 const { MESSAGES } = await import('../public/admin/messages.js');
+const { editedFields, upload } = await import('../public/admin/uploads.js');
 
 const latin1 = (text) => Buffer.from(text, 'latin1');
 const asBuffer = (bytes) => new Uint8Array(bytes).buffer;
@@ -57,4 +58,40 @@ test('the scripts use only texts that exist, and none is left over', () => {
   const scripts = readdirSync('public/admin').filter((f) => f.endsWith('.js') && f !== 'messages.js');
   const used = new Set(scripts.flatMap((f) => [...readFileSync(`public/admin/${f}`, 'utf8').matchAll(/\bt\.([a-zA-Z0-9]+)/g)].map((m) => m[1])));
   assert.deepEqual([...used].sort(), Object.keys(MESSAGES.en).sort());
+});
+
+test('trying an upload again sends only what is missing, and never into a share that exists', async (t) => {
+  const puts = [];
+  const asked = [];
+  let refuse = 'dos.txt';
+  t.mock.method(globalThis, 'fetch', async (url, { method, body }) => {
+    if (method === 'POST') {
+      const request = JSON.parse(body);
+      asked.push(request);
+      return Response.json({ tokens: request.files.map(({ name }) => ({ name, uploadUrl: `https://store.invalid/${request.slug}/${name}` })) });
+    }
+    puts.push(url.split('/').slice(3).join('/'));
+    return new Response(null, { status: url.endsWith(refuse) ? 400 : 200 });
+  });
+  const stored = new Set();
+  const chosen = ['uno.txt', 'dos.txt'].map((name) => new File([name], name, { lastModified: 1 }));
+  const run = (slug) => upload({ slug, chosen, taken: new Set(), stored, newShare: true, progress: () => {} });
+
+  await assert.rejects(run('nueva'), /dos\.txt/);
+  refuse = 'none';
+  const files = await run('nueva');
+  assert.deepEqual(puts, ['nueva/uno.txt', 'nueva/dos.txt', 'nueva/dos.txt']);
+  assert.deepEqual(files.map((f) => f.name), ['uno.txt', 'dos.txt'], 'the record names them all');
+  assert.ok(asked.every((request) => request.newShare === true));
+  await run('nueva');
+  assert.equal(puts.length, 3, 'nothing is left to send');
+  await run('otra');
+  assert.deepEqual(puts.slice(3), ['otra/uno.txt', 'otra/dos.txt'], 'another link is another place');
+});
+
+test('only edited fields are sent', () => {
+  const shown = { title: 'T', description: ' dos  espacios ', expiresAt: '2099-01-01T10:00' };
+  assert.deepEqual(editedFields({ ...shown }, shown), {});
+  assert.deepEqual(editedFields({ ...shown, description: '', expiresAt: '' }, shown), { description: null, expiresAt: null });
+  assert.deepEqual(editedFields({ title: ' Nuevo ', description: '', expiresAt: '' }), { title: 'Nuevo', description: null, expiresAt: null });
 });

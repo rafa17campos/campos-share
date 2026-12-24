@@ -13,6 +13,7 @@ async function login() {
   } catch (err) {
     status.textContent = wordingOf(err);
     button.disabled = false;
+    button.focus();
   }
 }
 

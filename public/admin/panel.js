@@ -5,8 +5,6 @@ import {
   MAX_FILE_BYTES,
   MAX_PAGE_BYTES,
   SLUG,
-  assetName,
-  contentTypeOf,
   decodeHtml,
   extensionOf,
   formatSize,
@@ -15,8 +13,10 @@ import {
   slugify,
 } from './files.js';
 import { language, t } from './messages.js';
+import { editedFields, put, upload } from './uploads.js';
 
-let shares = [];
+/** Null until the list arrives for the first time. */
+let shares = null;
 const open = new Set();
 
 const size = (bytes) => formatSize(bytes, language);
@@ -69,6 +69,7 @@ async function logout() {
   location.reload();
 }
 
+let opening = false;
 let loads = 0;
 /** Never throws: a list that could not be refreshed says so until it is. */
 async function load() {
@@ -89,12 +90,23 @@ async function load() {
 
 /** Opens a dialog about a share as it is now, not as it was when the list was loaded. */
 async function withFresh(share, openDialog) {
+  if (opening) return;
+  opening = true;
   try {
     openDialog(await api('GET', pathOf('shares', share.slug)));
   } catch (err) {
     say(wordingOf(err), true);
     await load();
+  } finally {
+    opening = false;
   }
+}
+
+/** The file called `name` of a share just read, which may have lost it. */
+function fileOf(share, name) {
+  const asset = share.assets.find((a) => a.name === name);
+  if (!asset) throw new Problem(t.errors['not-found']);
+  return asset;
 }
 
 /* ------------------------------------------------------------------------------------ List --- */
@@ -126,6 +138,7 @@ function action(name, label, about, key, onclick, props = {}) {
 }
 
 function render() {
+  if (!shares) return;
   const focused = document.activeElement?.dataset.key;
   const words = slugify(search.value).split('-').filter(Boolean);
   const found = shares.filter((s) => matches(s, words)).sort(ORDER[sort.value]);
@@ -133,7 +146,7 @@ function render() {
   list.replaceChildren(
     ...(found.length ? found.map(row) : [el('li', { class: 'muted' }, shares.length ? t.noMatch : t.empty)])
   );
-  focusOn(focused);
+  if (focused && !focusOn(focused)) search.focus();
 }
 
 function row(share) {
@@ -194,8 +207,8 @@ function files(share) {
           'div',
           { class: 'actions' },
           button('copy', t.copy, () => copy(asset.url)),
-          button('replace', t.replace, () => replaceFileDialog(share, asset)),
-          button('delete', t.delete, () => withFresh(share, (now) => removeFile(now, asset)), { class: 'danger' })
+          button('replace', t.replace, () => withFresh(share, (now) => replaceFileDialog(now, fileOf(now, asset.name)))),
+          button('delete', t.delete, () => withFresh(share, (now) => removeFile(now, fileOf(now, asset.name))), { class: 'danger' })
         )
       );
     }),
@@ -211,11 +224,12 @@ async function copy(url) {
 /* --------------------------------------------------------------------------------- Dialogs --- */
 
 /**
- * A modal with a form. `work` gets a function that shows progress; the dialog stays open, with the
- * reason, when it throws, and closes when it does not. A failure often means the list is behind, so
- * closing after one refreshes it.
+ * A modal with a form, one at a time. `work` gets a function that shows progress and returns what to
+ * say when it is done; the dialog stays open, with the reason, when it throws. A failure often means
+ * the list is behind, so closing after one refreshes it.
  */
 function dialog({ title, content, submit, danger = false, work }) {
+  if (document.querySelector('dialog')) return;
   const problem = el('p', { class: 'error', role: 'alert' });
   const progress = el('p', { class: 'muted', role: 'status' });
   const accept = el('button', { class: danger ? 'danger solid' : 'primary' }, submit);
@@ -227,6 +241,7 @@ function dialog({ title, content, submit, danger = false, work }) {
     'dialog',
     {
       'aria-labelledby': heading.id,
+      'aria-describedby': danger ? 'dialog-text' : null,
       oncancel: (e) => busy && e.preventDefault(),
       onclose: () => {
         box.remove();
@@ -241,22 +256,31 @@ function dialog({ title, content, submit, danger = false, work }) {
           event.preventDefault();
           if (busy) return;
           busy = accept.disabled = cancel.disabled = true;
+          failed = false;
           problem.textContent = '';
           try {
-            await work((text) => (progress.textContent = text));
-            failed = false;
+            const outcome = await work((text) => (progress.textContent = text));
             box.close();
+            say(outcome);
+            load();
           } catch (err) {
             failed = true;
             problem.textContent = wordingOf(err);
+            // Browsers let a second Escape close it, busy or not.
+            if (!box.open) {
+              say(problem.textContent, true);
+              load();
+            }
           } finally {
             progress.textContent = '';
             busy = accept.disabled = cancel.disabled = false;
+            // Disabling the button took the focus away from it.
+            if (box.open && !box.contains(document.activeElement)) accept.focus();
           }
         },
       },
       heading,
-      content,
+      danger ? el('p', { id: 'dialog-text' }, content) : content,
       problem,
       progress,
       el('div', { class: 'actions' })
@@ -318,12 +342,6 @@ function replacePageDialog(share) {
   else throw new Problem(t.errors['wrong-kind']);
 }
 
-/** Tells the person how it went and brings the list up to date. */
-async function done(text) {
-  say(text);
-  await load();
-}
-
 /** Publishes something new, or replaces the page `share`, just read from the server. */
 function shareDialog(share) {
   let chosen = [];
@@ -331,7 +349,9 @@ function shareDialog(share) {
   /** Settles when the text of the chosen page has been read. */
   let reading = Promise.resolve();
   const stored = new Set();
-  let slugTouched = false;
+  /** The inputs somebody typed in; the others follow the chosen file. */
+  const typed = new Set();
+  const typing = ({ target }) => (target.value ? typed.add(target) : typed.delete(target));
 
   const kind = el(
     'select',
@@ -341,18 +361,21 @@ function shareDialog(share) {
   );
   const kindField = field(t.kind, kind);
   kindField.hidden = true;
-  const title = el('input', { required: true, maxlength: 200, autocomplete: 'off', value: share?.title, oninput: fillSlug });
+  const title = el('input', { required: true, maxlength: 200, autocomplete: 'off', value: share?.title });
+  title.addEventListener('input', typing);
+  title.addEventListener('input', fillSlug);
   const slug = el('input', {
     required: true,
     maxlength: 80,
     autocomplete: 'off',
     autocapitalize: 'none',
     spellcheck: 'false',
-    oninput: () => (slugTouched = slug.value !== ''),
+    oninput: typing,
   });
-  const description = el('input', { maxlength: 300, autocomplete: 'off', value: share?.description });
-  const expiresBefore = share?.expiresAt ? toLocalInput(share.expiresAt) : '';
-  const expires = el('input', { type: 'datetime-local', value: expiresBefore });
+  const description = el('input', { maxlength: 300, autocomplete: 'off', value: share?.description, oninput: typing });
+  const expires = el('input', { type: 'datetime-local', value: share?.expiresAt && toLocalInput(share.expiresAt) });
+  const values = () => ({ title: title.value, description: description.value, expiresAt: expires.value });
+  const shown = share ? values() : {};
   const password = el('input', { type: 'password', autocomplete: 'new-password' });
   const unprotect = el('input', { type: 'checkbox', onchange: () => (password.disabled = unprotect.checked) });
 
@@ -375,28 +398,21 @@ function shareDialog(share) {
   function fill() {
     if (share || chosen.length === 0) return;
     const about = page !== null && kind.value === 'page' ? readPage(page) : null;
-    if (!title.value) title.value = about?.title || chosen[0].name.replace(/\.[^.]+$/, '');
-    if (!description.value && about) description.value = about.description;
+    if (!typed.has(title)) title.value = about?.title || chosen[0].name.replace(/\.[^.]+$/, '');
+    if (!typed.has(description)) description.value = about?.description ?? '';
     fillSlug();
   }
 
   function fillSlug() {
-    if (!slugTouched) slug.value = slugify(title.value).slice(0, 80).replace(/-+$/, '');
+    if (!typed.has(slug)) slug.value = slugify(title.value).slice(0, 80).replace(/-+$/, '');
   }
 
-  /** Replacing sends only what was edited, so the rest stays as the server has it. */
   function recordOf(html) {
-    const lang = html === null ? '' : readPage(html).lang;
-    const expiresAt = expires.value ? new Date(expires.value).toISOString() : null;
-    const newPassword = unprotect.checked ? { password: null } : password.value ? { password: password.value } : {};
-    const text = { title: title.value.trim(), description: description.value.trim() };
-    if (!share) return { ...text, description: text.description || null, lang: lang || language, expiresAt, ...newPassword };
+    const lang = (html !== null && readPage(html).lang) || (share ? '' : language);
     return {
-      ...(text.title !== share.title ? { title: text.title } : {}),
-      ...(text.description !== (share.description ?? '') ? { description: text.description || null } : {}),
+      ...editedFields(values(), shown),
       ...(lang ? { lang } : {}),
-      ...(expires.value !== expiresBefore ? { expiresAt } : {}),
-      ...newPassword,
+      ...(unprotect.checked ? { password: null } : password.value ? { password: password.value } : {}),
     };
   }
 
@@ -414,13 +430,13 @@ function shareDialog(share) {
     if (asPage) {
       const body = { ...record, html: page, ...(share ? { version: share.pageVersion } : { kind: 'uploaded', slug: slug.value }) };
       if (new Blob([JSON.stringify(body)]).size > MAX_PAGE_BYTES) throw new Problem(t.pageTooBig);
-      if (share) await confirmed('PUT', pathOf('shares', share.slug), `replace-page:${share.slug}`, body);
+      if (share) await confirmed(share, `replace-page:${share.slug}`, 'PUT', pathOf('shares', share.slug), body);
       else await api('POST', 'shares', body);
     } else {
       const assets = await upload({ slug: slug.value, chosen, taken: new Set(), stored, newShare: true, progress });
       await api('POST', 'shares', { ...record, slug: slug.value, kind: 'generated', assets });
     }
-    await done(share ? t.replaced : t.published);
+    return share ? t.replaced : t.published;
   }
 
   dialog({
@@ -452,7 +468,7 @@ function addFilesDialog(share) {
       const taken = new Set(share.assets.map((a) => a.name));
       const assets = await upload({ slug: share.slug, chosen, taken, stored, progress });
       await api('POST', pathOf('shares', share.slug, 'assets'), { assets });
-      await done(t.published);
+      return t.published;
     },
   });
 }
@@ -466,19 +482,20 @@ function replaceFileDialog(share, asset) {
     content: filePicker({ accept: extension ? `.${extension}` : undefined, onpick: (picked) => (chosen = picked) }),
     work: async (progress) => {
       checkFiles(chosen);
+      if (chosen.length > 1) throw new Problem(t.oneFile);
       const [file] = chosen;
       // The link keeps its name and its type, so the new bytes have to be of the same one.
-      if (slugify(extensionOf(file.name)) !== extension) throw new Problem(t.differentType(extension));
+      if (extension && slugify(extensionOf(file.name)) !== slugify(extension)) throw new Problem(t.differentType(extension));
       const { name, contentType } = asset;
       if (/charset=utf-8/i.test(contentType) && !(await isUtf8(file))) throw new Problem(t.notUtf8(file.name));
-      const { tokens } = await confirmed('POST', 'uploads', `overwrite-file:${share.slug}/${name}`, {
+      const { tokens } = await confirmed(share, `overwrite-file:${share.slug}/${name}`, 'POST', 'uploads', {
         slug: share.slug,
         files: [{ name, contentType, sizeBytes: file.size, overwrite: true }],
       });
       progress(t.uploading(1, 1));
       await put(tokens[0].uploadUrl, file, contentType);
       await api('PUT', pathOf('shares', share.slug, 'assets', name), {});
-      await done(t.replaced);
+      return t.replaced;
     },
   });
 }
@@ -488,73 +505,38 @@ function removeShare(share) {
     title: t.delete,
     submit: t.delete,
     danger: true,
-    content: el('p', {}, t.confirmDeleteShare(share.title)),
+    content: t.confirmDeleteShare(share.title),
     work: async () => {
       await deleteShare(share);
-      await done(t.deleted);
+      return t.deleted;
     },
   });
 }
 
-const deleteShare = (share) => confirmed('DELETE', pathOf('shares', share.slug), `delete-share:${share.slug}`);
+const deleteShare = (share) => confirmed(share, `delete-share:${share.slug}`, 'DELETE', pathOf('shares', share.slug));
 
 function removeFile(share, asset) {
-  if (!share.assets.some((a) => a.name === asset.name)) throw new Problem(t.errors['not-found']);
   // The last file takes the folder with it, and the passkey has to sign what really happens.
   const isLast = share.assets.length === 1;
   dialog({
     title: t.delete,
     submit: t.delete,
     danger: true,
-    content: el('p', {}, (isLast ? t.confirmDeleteLast : t.confirmDeleteFile)(asset.originalName)),
+    content: (isLast ? t.confirmDeleteLast : t.confirmDeleteFile)(asset.originalName),
     work: async () => {
       if (isLast) await deleteShare(share);
-      else await confirmed('DELETE', pathOf('shares', share.slug, 'assets', asset.name), `delete-file:${share.slug}/${asset.name}`);
-      await done(t.deleted);
+      else await confirmed(share, `delete-file:${share.slug}/${asset.name}`, 'DELETE', pathOf('shares', share.slug, 'assets', asset.name));
+      return t.deleted;
     },
   });
 }
 
 /* --------------------------------------------------------------------------------- Actions --- */
 
-/** Sends a request the server only accepts with a passkey signature for exactly this action. */
-async function confirmed(method, path, action, body) {
-  const { confirmation } = await usePasskey(action);
+/** Sends a request the server only accepts with a passkey signature for this action on `share` as it was read. */
+async function confirmed(share, action, method, path, body) {
+  const { confirmation } = await usePasskey(action, share.state);
   return api(method, path, body, { 'X-Admin-Confirmation': confirmation });
-}
-
-/**
- * Uploads new files straight to the store and returns how to name them in the record. `stored`
- * remembers what already arrived, because the store refuses the same name twice: trying again after
- * a failure uploads only what is missing.
- */
-async function upload({ slug, chosen, taken, stored, newShare = false, progress }) {
-  const files = [];
-  for (const file of chosen) {
-    const name = assetName(file.name, taken);
-    const mark = [slug, name, file.name, file.size, file.lastModified].join('/');
-    files.push({ file, name, mark, originalName: file.name, contentType: await contentTypeOf(file) });
-  }
-  const missing = files.filter(({ mark }) => !stored.has(mark));
-  if (missing.length > 0) {
-    const { tokens } = await api('POST', 'uploads', {
-      slug,
-      newShare,
-      files: missing.map(({ file, name, contentType }) => ({ name, contentType, sizeBytes: file.size })),
-    });
-    for (const [i, { file, name, mark, contentType }] of missing.entries()) {
-      progress(t.uploading(i + 1, missing.length));
-      await put(tokens.find((token) => token.name === name).uploadUrl, file, contentType);
-      stored.add(mark);
-    }
-  }
-  return files.map(({ name, originalName, contentType }) => ({ name, originalName, contentType }));
-}
-
-async function put(url, file, contentType) {
-  const res = await fetch(url, { method: 'PUT', headers: { 'Content-Type': contentType }, body: file }).catch(() => null);
-  if (!res) throw new Problem(t.unreachable);
-  if (!res.ok) throw new Problem(t.uploadRefused(file.name));
 }
 
 await load();
