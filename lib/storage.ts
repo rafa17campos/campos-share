@@ -418,7 +418,9 @@ export class VercelBlobStorage implements StorageProvider {
       }
       const pathname = `${slug}/${file.name}`;
       const constraints = {
-        allowedContentTypes: [file.contentType],
+        // The store compares only the type of the upload, without parameters: signed with a charset, it
+        // would match nothing and every text file would be refused.
+        allowedContentTypes: [file.contentType.split(';')[0].trim()],
         maximumSizeInBytes: file.sizeBytes,
         addRandomSuffix: false,
         allowOverwrite: Boolean(file.overwrite),
