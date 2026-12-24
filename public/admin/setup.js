@@ -5,6 +5,7 @@ import { copyText, el, encode, decode } from './common.js';
 import { t } from './messages.js';
 
 const { host, passkeys } = document.body.dataset;
+/** The passkeys already in the variable, and every one created since this page was opened. */
 const configured = JSON.parse(passkeys);
 
 const name = el('input', { id: 'name', required: true, maxlength: 40, autocomplete: 'off' });
@@ -31,8 +32,8 @@ async function create(event) {
     });
     const publicKey = credential?.response.getPublicKey();
     if (!publicKey) throw new Error('no public key');
-    const entry = { id: encode(credential.rawId), name: name.value.trim(), publicKey: encode(publicKey) };
-    show(JSON.stringify([...configured, entry]));
+    configured.push({ id: encode(credential.rawId), name: name.value.trim(), publicKey: encode(publicKey) });
+    show(JSON.stringify(configured));
   } catch {
     status.textContent = t.setupFailed;
   }

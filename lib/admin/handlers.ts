@@ -11,11 +11,12 @@
  */
 
 import { clientAddress, RateLimiter } from '../mcp/ratelimit.ts';
-import type { ShareInputBody, ShareInputRejection } from '../shareInput.ts';
+import type { DeclaredFile, ShareInputBody, ShareInputRejection } from '../shareInput.ts';
 import {
   PAGE_ASSET_NAME,
   SLUG_REGEX,
   appendAssets,
+  contentVersion,
   createShare,
   deleteShare,
   isRejection,
@@ -25,11 +26,11 @@ import {
   replaceShare,
   syncAssetFromStorage,
   toShareDetail,
-  type ShareDetail,
+  type ShareWriteResult,
   type UploadRequest,
 } from '../shares.ts';
 import { getStorage, type ShareMeta, type StorageProvider } from '../storage.ts';
-import { getAdminPasskeys, getAdminSecret, getAdminSite } from './config.ts';
+import { getAdminPasskeys, getAdminSecret, getAdminSite, type AdminPasskey } from './config.ts';
 import { ADMIN_HEADERS, adminPageResponse } from './pages.ts';
 import { readAssertion, verifyAssertion } from './passkey.ts';
 import {
@@ -39,8 +40,8 @@ import {
   createChallenge,
   createConfirmation,
   createSessionCookie,
-  isConfirmed,
   readChallenge,
+  readConfirmation,
   readSession,
   type AdminSession,
 } from './session.ts';
@@ -56,7 +57,12 @@ function json(body: unknown, status = 200, cookies: string[] = []): Response {
   return new Response(JSON.stringify(body), { status, headers });
 }
 
-const rejected = (r: ShareInputRejection) => json({ error: r.error }, r.status);
+/** `code` is what the page words for the person, in their language; `error` is for whoever debugs. */
+const refuse = (status: number, code: string, error: string, cookies: string[] = []) => json({ code, error }, status, cookies);
+const rejected = (r: ShareInputRejection) => refuse(r.status, r.code ?? 'invalid', r.error);
+const unknownRoute = () => refuse(404, 'not-found', 'Not Found');
+const unauthorized = (cookies: string[] = []) => refuse(401, 'unauthorized', 'Unauthorized', cookies);
+const invalidJson = () => refuse(400, 'invalid', 'Invalid JSON payload');
 
 /** The same answer the site gives to any unknown address. */
 function notFound(): Response {
@@ -117,13 +123,13 @@ export async function handleAdmin(request: Request): Promise<Response> {
   }
 
   if (passkeys.length === 0) return notFound();
-  if (request.method !== 'GET' && !isFromPanel(request)) return json({ error: 'Forbidden' }, 403);
+  if (request.method !== 'GET' && !isFromPanel(request)) return refuse(403, 'forbidden', 'Forbidden');
 
   const session = await readSession(request);
   const route = `${request.method} ${path.slice(1, 3).join('/')}`;
   if (path.length === 3 && route === 'POST passkey/options') return passkeyOptions(request, session);
   if (path.length === 3 && route === 'POST passkey/verify') return passkeyVerify(request, session);
-  if (!session) return json({ error: 'Unauthorized' }, 401);
+  if (!session) return unauthorized();
   if (path.length === 2 && route === 'POST logout') return json({}, 200, [clearCookie(SESSION_COOKIE)]);
 
   return handleShares(request, session, path.slice(1));
@@ -136,27 +142,27 @@ export async function handleAdmin(request: Request): Promise<Response> {
 /** A challenge to log in with, or to confirm the `action` in the body once logged in. */
 async function passkeyOptions(request: Request, session: AdminSession | null): Promise<Response> {
   const body = await readBody(request);
-  if (!body) return json({ error: 'Invalid JSON payload' }, 400);
+  if (!body) return invalidJson();
   const { rpId } = getAdminSite();
   if (body.action === undefined) {
     // No list of passkeys: a visitor learns nothing, and the browser offers the ones it holds.
     const { challenge, setCookie } = await createChallenge(null);
     return json({ challenge, rpId, allow: [] }, 200, [setCookie]);
   }
-  if (!session) return json({ error: 'Unauthorized' }, 401);
-  if (typeof body.action !== 'string' || body.action.length > 512) {
-    return json({ error: 'Field "action" must be a string' }, 400);
-  }
-  const { challenge, setCookie } = await createChallenge({ action: body.action, sid: session.id });
+  if (!session) return unauthorized();
+  const { action } = body;
+  const slug = typeof action === 'string' && action.length <= 512 ? slugOfAction(action) : null;
+  if (typeof action !== 'string' || !slug) return refuse(400, 'invalid', 'Field "action" does not name an action');
+  const state = await stateOf(slug);
+  const { challenge, setCookie } = await createChallenge({ action, sid: session.id, state });
   return json({ challenge, rpId, allow: getAdminPasskeys().map((p) => p.id) }, 200, [setCookie]);
 }
 
 /** Checks the signature of the pending challenge and grants what that challenge was for. */
 async function passkeyVerify(request: Request, session: AdminSession | null): Promise<Response> {
   const address = clientAddress(request);
-  if (address !== 'unknown' && !session) {
-    const limit = adminLoginLimiter.hit(address);
-    if (!limit.allowed) return json({ error: 'Too many attempts' }, 429);
+  if (address !== 'unknown' && !session && !adminLoginLimiter.hit(address).allowed) {
+    return refuse(429, 'too-many-attempts', 'Too many attempts');
   }
   const spent = clearCookie(CHALLENGE_COOKIE);
   const pending = await readChallenge(request);
@@ -166,15 +172,27 @@ async function passkeyVerify(request: Request, session: AdminSession | null): Pr
       ? verifyAssertion(assertion, { challenge: pending.challenge, ...getAdminSite() }, getAdminPasskeys())
       : null;
   if (!pending || !passkey) {
-    log('passkey-refused', session);
-    return json({ error: 'Passkey not accepted' }, 401, [spent]);
+    log('passkey', session?.passkey ?? null, 401);
+    return refuse(401, 'passkey-refused', 'Passkey not accepted', [spent]);
   }
   if (pending.purpose === null) {
-    log('login', { passkey });
+    log('login', passkey, 200);
     return json({}, 200, [spent, await createSessionCookie(passkey)]);
   }
-  if (!session || session.id !== pending.purpose.sid) return json({ error: 'Unauthorized' }, 401, [spent]);
-  return json({ confirmation: await createConfirmation(pending.purpose) }, 200, [spent]);
+  if (session?.id !== pending.purpose.sid) return unauthorized([spent]);
+  return json({ confirmation: await createConfirmation(pending.purpose, passkey, pending.expiresAt) }, 200, [spent]);
+}
+
+/** The share an action is about: actions read `verb:slug` or `verb:slug/file`. */
+function slugOfAction(action: string): string | null {
+  const slug = action.slice(action.indexOf(':') + 1).split('/')[0];
+  return SLUG_REGEX.test(slug) ? slug : null;
+}
+
+/** Changes with every write to the share (`rev`), and when it is deleted and published again. */
+async function stateOf(slug: string): Promise<string> {
+  const meta = await getStorage().getMeta(slug);
+  return meta ? `${meta.createdAt} ${meta.rev ?? ''}` : '';
 }
 
 /** Runs `then` only when the request carries a passkey confirmation of exactly this action. */
@@ -184,42 +202,55 @@ async function confirmed(
   action: string,
   then: () => Promise<Response>
 ): Promise<Response> {
-  if (!(await isConfirmed(request.headers.get(CONFIRMATION_HEADER), session, action))) {
-    return json({ error: 'Confirm this action with your passkey', action }, 403);
-  }
-  log(action, session);
-  return then();
+  const slug = slugOfAction(action);
+  const passkey = slug
+    ? await readConfirmation(request.headers.get(CONFIRMATION_HEADER), { action, sid: session.id, state: await stateOf(slug) })
+    : null;
+  if (!passkey) return refuse(403, 'unconfirmed', `Confirm "${action}" with a passkey`);
+  return logged(action, passkey, then);
 }
 
-/** What happened and which passkey did it; never file content, titles or passwords. */
-function log(event: string, who: Pick<AdminSession, 'passkey'> | null): void {
-  console.info(JSON.stringify({ admin: event, passkey: who?.passkey.name ?? null }));
+/** What was tried, with which passkey, and how it ended; never file content, titles or passwords. */
+function log(event: string, passkey: AdminPasskey | null, status: number): void {
+  console.info(JSON.stringify({ admin: event.slice(0, 300), passkey: passkey?.name ?? null, status }));
+}
+
+async function logged(event: string, passkey: AdminPasskey, run: () => Promise<Response>): Promise<Response> {
+  let status = 500;
+  try {
+    const response = await run();
+    status = response.status;
+    return response;
+  } finally {
+    log(event, passkey, status);
+  }
 }
 
 /* ------------------------------------------------------------------------------------------ */
 /* Shares                                                                                       */
 /* ------------------------------------------------------------------------------------------ */
 
-type AdminShare = ShareDetail & { sizeBytes: number };
-
-/** A page's size is not in its record, so it is asked of the store. */
-async function toAdminShare(storage: StorageProvider, meta: ShareMeta): Promise<AdminShare> {
-  const detail = toShareDetail(meta);
-  if (meta.kind !== 'uploaded') return { ...detail, sizeBytes: detail.totalSize };
-  const page = await storage.headAsset(meta.slug, PAGE_ASSET_NAME).catch(() => null);
-  return { ...detail, sizeBytes: page?.size ?? 0 };
+async function listForPanel(storage: StorageProvider): Promise<Response> {
+  // A page's size is not in its record.
+  const [metas, pageSizes] = await Promise.all([listShares(storage), storage.sizesOf(PAGE_ASSET_NAME)]);
+  return json(
+    metas.map((meta) => {
+      const detail = toShareDetail(meta);
+      return { ...detail, sizeBytes: meta.kind === 'uploaded' ? (pageSizes.get(meta.slug) ?? 0) : detail.totalSize };
+    })
+  );
 }
 
-const LIST_BATCH = 10;
-
-async function listForPanel(storage: StorageProvider): Promise<AdminShare[]> {
-  const metas = await listShares(storage);
-  const shares: AdminShare[] = [];
-  for (let i = 0; i < metas.length; i += LIST_BATCH) {
-    shares.push(...(await Promise.all(metas.slice(i, i + LIST_BATCH).map((m) => toAdminShare(storage, m)))));
-  }
-  return shares;
+/** One share as it is now, with the version of its page to hand back when replacing it. */
+async function readForPanel(storage: StorageProvider, slug: string): Promise<Response> {
+  const meta: ShareMeta | null = await storage.getMeta(slug);
+  if (!meta) return unknownRoute();
+  const page = meta.kind === 'uploaded' ? await storage.headAsset(slug, PAGE_ASSET_NAME) : null;
+  return json({ ...toShareDetail(meta), pageVersion: page ? contentVersion(page.etag) : null });
 }
+
+const written = (result: ShareWriteResult | { meta: ShareMeta } | ShareInputRejection, status = 200) =>
+  isRejection(result) ? rejected(result) : json(toShareDetail(result.meta), status);
 
 /** `path` is what follows `/admin/api`: uploads, shares, shares/{slug}, shares/{slug}/assets[/{name}]. */
 async function handleShares(request: Request, session: AdminSession, path: string[]): Promise<Response> {
@@ -228,57 +259,58 @@ async function handleShares(request: Request, session: AdminSession, path: strin
   const [resource, slug, sub, ...rest] = path;
   const name = rest.join('/');
 
-  if (method === 'GET' && resource === 'shares' && path.length === 1) {
-    return json(await listForPanel(storage));
-  }
+  if (method === 'GET' && resource === 'shares' && path.length === 1) return listForPanel(storage);
+  if (slug !== undefined && !SLUG_REGEX.test(slug)) return unknownRoute();
+  if (method === 'GET' && resource === 'shares' && path.length === 2) return readForPanel(storage, slug);
 
-  if (method === 'DELETE' && resource === 'shares' && slug && SLUG_REGEX.test(slug)) {
+  if (method === 'DELETE' && resource === 'shares' && slug) {
     if (path.length === 2) {
       return confirmed(request, session, `delete-share:${slug}`, async () => {
         await deleteShare(storage, slug);
-        return json({ shareDeleted: true });
+        return json({});
       });
     }
     if (sub === 'assets' && name) {
+      // The last file takes the share with it, and that is another action to confirm.
       return confirmed(request, session, `delete-file:${slug}/${name}`, async () => {
-        const result = await removeAsset(storage, slug, name);
-        return isRejection(result) ? rejected(result) : json({ shareDeleted: result.shareDeleted });
+        const result = await removeAsset(storage, slug, name, { keepShare: true });
+        return isRejection(result) ? rejected(result) : json({});
       });
     }
   }
 
-  if (method !== 'POST' && method !== 'PUT') return json({ error: 'Not Found' }, 404);
+  if (method !== 'POST' && method !== 'PUT') return unknownRoute();
   const body = await readBody(request);
-  if (!body) return json({ error: 'Invalid JSON payload' }, 400);
+  if (!body) return invalidJson();
+  const audited = (event: string, run: () => Promise<Response>) => logged(event, session.passkey, run);
 
   if (method === 'POST' && resource === 'uploads' && path.length === 1) {
     return uploads(request, session, storage, body);
   }
   if (method === 'POST' && resource === 'shares' && path.length === 1) {
-    const result = await createShare(storage, String(body.slug ?? ''), body as ShareInputBody);
-    if (isRejection(result)) return rejected(result);
-    log(`create-share:${result.meta.slug}`, session);
-    return json(await toAdminShare(storage, result.meta), 201);
+    const newSlug = String(body.slug ?? '');
+    return audited(`create-share:${newSlug}`, async () => written(await createShare(storage, newSlug, body as ShareInputBody), 201));
   }
-  if (resource !== 'shares' || !slug) return json({ error: 'Not Found' }, 404);
+  if (resource !== 'shares' || !slug) return unknownRoute();
 
   if (method === 'PUT' && path.length === 2) {
-    return replacePage(request, session, storage, slug, body);
+    // Fields left out keep what the record says now, not what the page showed when it was loaded.
+    const { version, ...changes } = body;
+    if (typeof version !== 'string' || !version) return refuse(400, 'invalid', 'Field "version" is required');
+    return confirmed(request, session, `replace-page:${slug}`, async () =>
+      written(await replaceShare(storage, slug, changes as ShareInputBody, { asPagePatch: true, ifVersion: version }))
+    );
   }
   if (method === 'POST' && sub === 'assets' && !name) {
-    const assets = Array.isArray(body.assets) ? body.assets : [];
-    const result = await appendAssets(storage, slug, assets);
-    if (isRejection(result)) return rejected(result);
-    log(`add-files:${slug}`, session);
-    return json(await toAdminShare(storage, result.meta));
+    const assets = (Array.isArray(body.assets) ? body.assets : []) as DeclaredFile[];
+    return audited(`add-files:${slug}`, async () => written(await appendAssets(storage, slug, assets)));
   }
   // After a confirmed overwrite: only brings the record in line with the bytes already stored. The
   // file keeps its content type, so this cannot turn a picture into a page.
   if (method === 'PUT' && sub === 'assets' && name) {
-    const result = await syncAssetFromStorage(storage, slug, name);
-    return isRejection(result) ? rejected(result) : json(await toAdminShare(storage, result.meta));
+    return audited(`sync-file:${slug}/${name}`, async () => written(await syncAssetFromStorage(storage, slug, name)));
   }
-  return json({ error: 'Not Found' }, 404);
+  return unknownRoute();
 }
 
 /**
@@ -299,27 +331,14 @@ async function uploads(
     overwrite: f?.overwrite === true,
   }));
   const issue = async () => {
+    // The files of a new share must not end up inside one that is already there.
+    if (body.newShare === true && SLUG_REGEX.test(slug) && (await storage.getMeta(slug))) {
+      return refuse(409, 'slug-taken', `Share "${slug}" already exists`);
+    }
     const result = await issueUploadUrls(storage, slug, files);
     return isRejection(result) ? rejected(result) : json({ tokens: result.tokens });
   };
-  if (!files.some((f) => f.overwrite)) return issue();
-  if (files.length > 1) return json({ error: 'Files are overwritten one at a time' }, 400);
+  if (!files.some((f) => f.overwrite)) return logged(`upload-files:${slug}`, session.passkey, issue);
+  if (files.length > 1) return refuse(400, 'invalid', 'Files are overwritten one at a time');
   return confirmed(request, session, `overwrite-file:${slug}/${files[0].name}`, issue);
-}
-
-/** Replaces the HTML of a page. A folder is changed file by file, never as a whole. */
-async function replacePage(
-  request: Request,
-  session: AdminSession,
-  storage: StorageProvider,
-  slug: string,
-  body: Record<string, unknown>
-): Promise<Response> {
-  return confirmed(request, session, `replace-page:${slug}`, async () => {
-    const existing = SLUG_REGEX.test(slug) ? await storage.getMeta(slug) : null;
-    if (!existing) return json({ error: 'Not Found' }, 404);
-    if (existing.kind !== 'uploaded') return json({ error: `Share "${slug}" is a folder, not a page` }, 409);
-    const result = await replaceShare(storage, slug, { ...body, kind: 'uploaded' } as ShareInputBody);
-    return isRejection(result) ? rejected(result) : json(await toAdminShare(storage, result.meta));
-  });
 }

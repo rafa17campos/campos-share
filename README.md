@@ -349,7 +349,7 @@ Then `/mcp auth share` inside the CLI. Or with the static token and no browser:
 
 ## Owner's panel (`/admin`)
 
-A page to see everything that is published and to upload, replace and delete it from a browser. It is **off unless configured**: without `ADMIN_SESSION_SECRET`, everything under `/admin` answers `404`.
+A page to see everything that is published and to upload, replace and delete it from a browser. It is **off unless configured**: without `ADMIN_SESSION_SECRET`, its pages and its API answer `404`. Only its scripts and styles (`/admin/*.js`, `/admin/admin.css`) are still served; they are the public files of this repository.
 
 **It shares no credential with the other doors.** You log in with a passkey only. The MCP passphrase, the MCP tokens and `SHARE_API_TOKEN` do not open the panel, and its session is worth nothing at `/mcp` or `/api`.
 
@@ -359,20 +359,23 @@ A page to see everything that is published and to upload, replace and delete it 
 2. Open `$SHARE_BASE_URL/admin/setup`, create a passkey and copy the value it prints. The page only shows a public key and changes nothing: whoever cannot edit the environment cannot let themselves in.
 3. Set `ADMIN_PASSKEYS` to that value and deploy again. `/admin` now answers, and `/admin/setup` asks for a session.
 
-To add a passkey, log in, open `/admin/setup` and replace the variable with the new value, which includes the ones already there. To remove one, delete its entry: its sessions end with it. If you lose them all, empty `ADMIN_PASSKEYS` and start from step 2.
+To add a passkey, log in, open `/admin/setup` and replace the variable with the new value, which includes the ones already there. To remove one, delete its entry and deploy: its sessions end with it. If you lose them all, empty `ADMIN_PASSKEYS` and start from step 2.
+
+**A change of either variable counts from the next deployment on.** Earlier deployments keep running with the old values at their own `*.vercel.app` addresses. After removing a passkey or rotating the secret because something leaked, delete them, or keep them behind Vercel's Deployment Protection.
 
 Set both variables for the Production environment only. A passkey belongs to the host of `SHARE_BASE_URL`, so it does not work on preview deployments.
 
 ### How it is protected
 
-* **Sessions** last one hour, in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Nothing is stored, so logging out forgets the cookie in that browser; to end every session at once, rotate `ADMIN_SESSION_SECRET`.
-* **Deleting, overwriting a file and replacing a page** need a passkey signature for that one action, on top of the session. The server checks it, and it is good for two minutes.
+* **Sessions** last one hour, in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Nothing is stored, so logging out forgets the cookie in that browser; to end every session at once, rotate `ADMIN_SESSION_SECRET` and deploy.
+* **Deleting, overwriting a file and replacing a page** need a passkey signature for that one action, on top of the session. The server checks it. It ends two minutes after it was asked for, and as soon as the share changes, so it cannot be used twice or on something published later under the same name. The exception is overwriting a file: what the signature gives is an upload URL to that one file, and the store accepts it for 15 minutes.
+* **Replacing a page** sends only what you edited, and is refused if the page changed after you opened the dialog.
 * **Writes** must come from the panel's own page: `Origin` has to be exactly `$SHARE_BASE_URL`, because `SameSite` alone lets sibling subdomains through.
 * **Scripts** run only with the nonce of each response. `'self'` is not allowed, since uploaded files are served from the same origin.
 * **Files** go from the browser to the store through presigned URLs, as everywhere else. A file replaced in place keeps its name and content type.
-* **Every login and write** is logged with the name of the passkey, never with content.
+* **Every login and write** is logged with the passkey that signed it and the status it ended with, never with content. A file uploaded straight to the store shows as the request for its URL.
 
-What it cannot do: the passkey's signature counter is not checked (there is nowhere to keep it), and whoever takes over the application itself, or the MCP passphrase, still reaches every share without the panel.
+What it cannot do: a stolen session cannot delete or replace anything, but for up to an hour it can read the list and publish or add files in your name. The passkey's signature counter is not checked (there is nowhere to keep it), and whoever takes over the application itself, or the MCP passphrase, still reaches every share without the panel.
 
 ---
 
@@ -398,7 +401,7 @@ npm run build
 
 1. **Import the repository.** Vercel Dashboard → **Add New → Project** → pick this repository. The framework is detected as **Next.js**; leave Build Command, Output Directory and Root Directory at their defaults.
 2. **Create the Blob store.** Project → **Storage** → **Create** → **Blob**, and connect it to the project. That connection is what supplies `BLOB_READ_WRITE_TOKEN`; do not paste the token by hand.
-3. **Add the environment variables** under **Settings → Environment Variables**. All of them are read at request time and fail fast when missing — there are no fallback defaults.
+3. **Add the environment variables** under **Settings → Environment Variables**. All of them are read at request time. A required one that is missing is an error, never a fallback default, and so is an `ADMIN_*` one that is weak, reused or malformed. Without the `ADMIN_*` ones, the panel is off.
 
    | Variable | Required | What it is |
    | --- | --- | --- |

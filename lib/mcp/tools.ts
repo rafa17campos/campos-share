@@ -227,7 +227,7 @@ export function slugFromFilename(filename: string): string {
 async function chooseSlug(storage: StorageProvider, prefix: string | undefined, filename: string) {
   if (prefix !== undefined && prefix !== '') {
     if (!isValidSlug(prefix)) {
-      return fail(`"${prefix}" is not a valid prefix: lowercase letters, digits and single hyphens only ("api", "mcp" and "oauth" are reserved).`);
+      return fail(`"${prefix}" is not a valid prefix: lowercase letters, digits and single hyphens only ("admin", "api", "mcp" and "oauth" are reserved).`);
     }
     return prefix;
   }
@@ -703,7 +703,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             .string()
             .min(1)
             .max(80)
-            .describe('Name the page is published under, which is also its path on the site: lowercase letters, digits and single hyphens ("api", "mcp" and "oauth" are reserved).'),
+            .describe('Name the page is published under, which is also its path on the site: lowercase letters, digits and single hyphens ("admin", "api", "mcp" and "oauth" are reserved).'),
           html: z.string().describe('The complete HTML document, as UTF-8 text.'),
           title: z.string().min(1).max(200).describe('Title of the page, used for <title> and og:title when the document has none.'),
           description: z
@@ -764,7 +764,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
 
       const prefix = args.prefix.trim().replace(/^\/+|\/+$/g, '');
       if (!isValidSlug(prefix)) {
-        return fail(`"${prefix}" is not a valid page name: lowercase letters, digits and single hyphens only ("api", "mcp" and "oauth" are reserved).`);
+        return fail(`"${prefix}" is not a valid page name: lowercase letters, digits and single hyphens only ("admin", "api", "mcp" and "oauth" are reserved).`);
       }
       const html = readHtml(args.html);
       if (typeof html !== 'string') return html;

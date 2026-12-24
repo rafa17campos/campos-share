@@ -30,7 +30,7 @@ The filesystem under `public/` is reserved strictly for application-level static
 
 ### The MCP door
 The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "MCP server"). Rules for anyone touching it:
-* **One place for share operations**: `lib/shares.ts` creates, replaces, extends and removes shares. Both the HTTP routes under `app/api/` and the MCP tools in `lib/mcp/tools.ts` call it. Never reimplement a share write in a route or a tool.
+* **One place for share operations**: `lib/shares.ts` creates, replaces, extends and removes shares. The HTTP routes under `app/api/`, the MCP tools in `lib/mcp/tools.ts` and the panel's `lib/admin/handlers.ts` call it. Never reimplement a share write in any of them.
 * **Least common denominator tools**: only tools (no resources, no prompts), snake_case names, flat JSON Schemas with basic types, string enums, explicit `required` and a `description` on every field; no `anyOf`/`oneOf`/`$ref`/`additionalProperties`/`$schema`. `tests/mcp.test.mjs` enforces this on the real `tools/list`; keep that test green rather than loosening it. Nothing vendor-specific in the core (no UI widgets, no vendor `_meta`).
 * **Tool failures are results**: return `{ isError: true }` with an actionable message; never throw out of a tool handler.
 * **Every tool carries annotations** (`readOnlyHint`, `destructiveHint`, `idempotentHint`) and an `outputSchema`, and returns both text `content` and `structuredContent`. The one exception is `read_file`: its result is a file, not data, and a host that sees `structuredContent` reads only that (ChatGPT) while others read only the text, so it returns text alone (a `key: value` header block, then the content) rather than the file twice. `upload_file` never overwrites; replacing content is `update_file` (or `create_upload_url` with `overwrite`), marked destructive so hosts ask before running it. `read_file` is how a client sees what it is about to replace, and the `version` it returns makes `update_page`/`update_file` conditional (`ifVersion` in `lib/shares.ts`, `ifMatch` on the blob).
@@ -43,6 +43,7 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
 * **One gate**: every request enters through `handleAdmin` in `lib/admin/handlers.ts`, which checks that the panel is configured, where a write comes from and the session, in that order. Do not add another route file under `app/admin/`.
 * **Its own credentials**: never accept the MCP passphrase, an MCP token or `SHARE_API_TOKEN` here, nor a panel session anywhere else.
 * **Whatever destroys published content goes through `confirmed()`**, with an action that names exactly what is destroyed.
+* **Answers carry a `code`**: the page words it from `errors` in `messages.js`; the English `error` is for whoever debugs. A new code needs its text there (`tests/admin-client.test.mjs` checks).
 * **The scripts in `public/admin/` are public and unbundled**: no secrets, no `innerHTML`, texts in `messages.js` in English and Spanish. Never put `'self'` in the page's `script-src`: uploaded files live on this origin.
 
 ---
@@ -79,7 +80,7 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
   * Every storage read bypasses Blob's CDN cache (`useCache: false` in `lib/storage.ts`) and every write sets the shortest `cacheControlMaxAge`. Blob serves cached reads for up to a minute after a delete or overwrite; a stale `__meta.json` makes a deleted share read as existing and drops files from the next write. Do not reintroduce cached reads of the record.
 * **Zero Secrets & No Fallback Defaults (Strict)**:
   * Never commit or publish secrets, API keys, passwords, bearer tokens, private keys, or `.env` files. There are NO exceptions.
-  * Required environment variables (`SHARE_API_TOKEN`, `SHARE_COOKIE_SECRET`, `SHARE_BASE_URL`, and for `/mcp` `MCP_OAUTH_SECRET` and `MCP_LOGIN_PASSPHRASE_HASH`) must fail fast if missing—never fall back to literals or silently degrade. `ADMIN_SESSION_SECRET` unset turns the panel off; set but weak or reused, it fails. Optional MCP settings (`MCP_STATIC_TOKEN`, `MCP_STATIC_TOKEN_SCOPES`, `MCP_OAUTH_CLIENTS`, `MCP_ALLOWED_ORIGINS`, `SHARE_DEFAULT_LANG`) are documented in `.env.example`.
+  * Required environment variables (`SHARE_API_TOKEN`, `SHARE_COOKIE_SECRET`, `SHARE_BASE_URL`, and for `/mcp` `MCP_OAUTH_SECRET` and `MCP_LOGIN_PASSPHRASE_HASH`) must fail fast if missing—never fall back to literals or silently degrade. `ADMIN_SESSION_SECRET` unset turns the panel off; set but weak or reused, it fails. `ADMIN_PASSKEYS` unset leaves only `/admin/setup`; malformed, it fails. Optional MCP settings (`MCP_STATIC_TOKEN`, `MCP_STATIC_TOKEN_SCOPES`, `MCP_OAUTH_CLIENTS`, `MCP_ALLOWED_ORIGINS`, `SHARE_DEFAULT_LANG`) are documented in `.env.example`.
   * Secret scanning should be enforced before upload. Do not add commit-time scanners to this repo.
 * **Preserve Spanish Accents**:
   * Preserve characters `á`, `é`, `í`, `ó`, `ú`, `ñ` in code, content, templates, and docs.

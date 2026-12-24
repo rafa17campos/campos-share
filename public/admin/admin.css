@@ -49,6 +49,7 @@ main { max-width: 60rem; margin: 0 auto; padding: 0 1rem 5rem; display: grid; gr
 .card.wide { max-width: 34rem; }
 .card form { display: grid; gap: .5rem; }
 
+.outdated { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 .tools { display: flex; gap: .5rem; }
 .tools input { flex: 1; min-width: 0; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; }

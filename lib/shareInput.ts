@@ -42,7 +42,12 @@ export function readSha256(raw: unknown): string | undefined | ShareInputRejecti
   return raw.trim().toLowerCase();
 }
 
-export type ShareInputRejection = { error: string; status: number };
+export type ShareInputRejection = {
+  error: string;
+  status: number;
+  /** Names the reason for a caller that words it itself (the panel). `/api` and MCP answer with `error`. */
+  code?: 'slug-taken' | 'file-taken' | 'slug-invalid' | 'expired' | 'stale' | 'wrong-kind' | 'last-file' | 'not-found';
+};
 
 export type ShareInputAccepted = {
   title: string;

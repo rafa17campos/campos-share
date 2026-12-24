@@ -1,14 +1,16 @@
 // The owner's panel: every share, and uploading, replacing and deleting them.
 
-import { Problem, api, copyText, el, usePasskey } from './common.js';
+import { Problem, api, copyText, el, usePasskey, wordingOf } from './common.js';
 import {
   MAX_FILE_BYTES,
   MAX_PAGE_BYTES,
   SLUG,
   assetName,
   contentTypeOf,
+  decodeHtml,
   extensionOf,
   formatSize,
+  isUtf8,
   readPage,
   slugify,
 } from './files.js';
@@ -34,6 +36,12 @@ const sort = el(
 );
 const total = el('p', { class: 'muted' });
 const list = el('ul', { class: 'shares' });
+const outdated = el(
+  'p',
+  { class: 'outdated', role: 'alert', hidden: true },
+  el('span', { class: 'error' }),
+  el('button', { type: 'button', onclick: load }, t.retry)
+);
 const notice = el('p', { class: 'notice', role: 'status' });
 
 document.body.append(
@@ -44,7 +52,7 @@ document.body.append(
     el('button', { type: 'button', class: 'primary', onclick: () => shareDialog() }, t.newShare),
     el('button', { type: 'button', onclick: logout }, t.logout)
   ),
-  el('main', {}, el('div', { class: 'tools' }, search, sort), total, list),
+  el('main', {}, el('div', { class: 'tools' }, search, sort), outdated, total, list),
   notice
 );
 
@@ -56,22 +64,36 @@ function say(text, failed = false) {
   noticeTimer = setTimeout(() => (notice.textContent = ''), failed ? 8000 : 3000);
 }
 
-const wordingOf = (err) => {
-  if (!(err instanceof Problem)) console.error(err);
-  return err instanceof Problem ? err.message : t.failed;
-};
-
 async function logout() {
   await api('POST', 'logout', {}).catch(() => {});
   location.reload();
 }
 
+let loads = 0;
+/** Never throws: a list that could not be refreshed says so until it is. */
 async function load() {
+  const mine = (loads += 1);
+  let problem = '';
+  let fresh = shares;
   try {
-    shares = await api('GET', 'shares');
-    render();
+    fresh = await api('GET', 'shares');
+  } catch (err) {
+    problem = `${t.outdated} ${wordingOf(err)}`;
+  }
+  if (mine !== loads) return; // a later refresh is on its way
+  shares = fresh;
+  outdated.hidden = !problem;
+  outdated.firstChild.textContent = problem;
+  render();
+}
+
+/** Opens a dialog about a share as it is now, not as it was when the list was loaded. */
+async function withFresh(share, openDialog) {
+  try {
+    openDialog(await api('GET', pathOf('shares', share.slug)));
   } catch (err) {
     say(wordingOf(err), true);
+    await load();
   }
 }
 
@@ -91,17 +113,32 @@ function matches(share, words) {
   return words.every((word) => plain.includes(word));
 }
 
+/** Rendering replaces the buttons, so the focus goes back to the one with the same key. */
+function focusOn(key) {
+  const target = key && [...list.querySelectorAll('[data-key]')].find((b) => b.dataset.key === key);
+  if (target) target.focus();
+  return Boolean(target);
+}
+
+/** A button of the list. `about` tells it apart from the same button of the other rows. */
+function action(name, label, about, key, onclick, props = {}) {
+  return el('button', { type: 'button', 'aria-label': `${label}: ${about}`, 'data-key': `${name}:${key}`, onclick, ...props }, label);
+}
+
 function render() {
+  const focused = document.activeElement?.dataset.key;
   const words = slugify(search.value).split('-').filter(Boolean);
   const found = shares.filter((s) => matches(s, words)).sort(ORDER[sort.value]);
   total.textContent = t.total(found.length, size(found.reduce((sum, s) => sum + s.sizeBytes, 0)));
   list.replaceChildren(
     ...(found.length ? found.map(row) : [el('li', { class: 'muted' }, shares.length ? t.noMatch : t.empty)])
   );
+  focusOn(focused);
 }
 
 function row(share) {
   const isPage = share.kind === 'uploaded';
+  const button = (name, label, onclick, props) => action(name, label, share.title, share.slug, onclick, props);
   const about = [isPage ? t.page : t.files(share.assetCount), size(share.sizeBytes), day(share.createdAt)];
   return el(
     'li',
@@ -109,7 +146,7 @@ function row(share) {
     el(
       'div',
       { class: 'what' },
-      el('a', { href: share.url, target: '_blank', rel: 'noopener' }, share.title),
+      el('a', { href: share.url, target: '_blank', rel: 'noopener noreferrer' }, share.title),
       el('p', { class: 'muted' }, `/${share.slug} · ${about.join(' · ')}`),
       el(
         'p',
@@ -123,11 +160,10 @@ function row(share) {
     el(
       'div',
       { class: 'actions' },
-      el('button', { type: 'button', onclick: () => copy(share.url) }, t.copy),
-      isPage && el('button', { type: 'button', onclick: () => shareDialog(share) }, t.replace),
-      !isPage &&
-        el('button', { type: 'button', 'aria-expanded': String(open.has(share.slug)), onclick: () => toggle(share) }, t.more),
-      el('button', { type: 'button', class: 'danger', onclick: () => removeShare(share) }, t.delete)
+      button('copy', t.copy, () => copy(share.url)),
+      isPage && button('replace', t.replace, () => withFresh(share, replacePageDialog)),
+      !isPage && button('files', t.more, () => toggle(share), { 'aria-expanded': String(open.has(share.slug)) }),
+      button('delete', t.delete, () => withFresh(share, removeShare), { class: 'danger' })
     ),
     open.has(share.slug) && !isPage && files(share)
   );
@@ -142,26 +178,28 @@ function files(share) {
   return el(
     'ul',
     { class: 'files' },
-    share.assets.map((asset) =>
-      el(
+    share.assets.map((asset) => {
+      const button = (name, label, onclick, props) =>
+        action(name, label, asset.originalName, `${share.slug}/${asset.name}`, onclick, props);
+      return el(
         'li',
         {},
         el(
           'div',
           { class: 'what' },
-          el('a', { href: asset.url, target: '_blank', rel: 'noopener' }, asset.originalName),
+          el('a', { href: asset.url, target: '_blank', rel: 'noopener noreferrer' }, asset.originalName),
           el('p', { class: 'muted' }, `${asset.name} · ${size(asset.sizeBytes)}`)
         ),
         el(
           'div',
           { class: 'actions' },
-          el('button', { type: 'button', onclick: () => copy(asset.url) }, t.copy),
-          el('button', { type: 'button', onclick: () => replaceFileDialog(share, asset) }, t.replace),
-          el('button', { type: 'button', class: 'danger', onclick: () => removeFile(share, asset) }, t.delete)
+          button('copy', t.copy, () => copy(asset.url)),
+          button('replace', t.replace, () => replaceFileDialog(share, asset)),
+          button('delete', t.delete, () => withFresh(share, (now) => removeFile(now, asset)), { class: 'danger' })
         )
-      )
-    ),
-    el('li', {}, el('button', { type: 'button', onclick: () => addFilesDialog(share) }, t.add))
+      );
+    }),
+    el('li', {}, action('add', t.add, share.title, share.slug, () => withFresh(share, addFilesDialog)))
   );
 }
 
@@ -174,16 +212,28 @@ async function copy(url) {
 
 /**
  * A modal with a form. `work` gets a function that shows progress; the dialog stays open, with the
- * reason, when it throws, and closes when it does not.
+ * reason, when it throws, and closes when it does not. A failure often means the list is behind, so
+ * closing after one refreshes it.
  */
 function dialog({ title, content, submit, danger = false, work }) {
   const problem = el('p', { class: 'error', role: 'alert' });
   const progress = el('p', { class: 'muted', role: 'status' });
   const accept = el('button', { class: danger ? 'danger solid' : 'primary' }, submit);
+  const heading = el('h2', { id: 'dialog-title' }, title);
+  const opener = document.activeElement?.dataset.key;
   let busy = false;
+  let failed = false;
   const box = el(
     'dialog',
-    { onclose: () => box.remove(), oncancel: (e) => busy && e.preventDefault() },
+    {
+      'aria-labelledby': heading.id,
+      oncancel: (e) => busy && e.preventDefault(),
+      onclose: () => {
+        box.remove();
+        if (document.activeElement === document.body && !focusOn(opener)) search.focus();
+        if (failed) load();
+      },
+    },
     el(
       'form',
       {
@@ -194,8 +244,10 @@ function dialog({ title, content, submit, danger = false, work }) {
           problem.textContent = '';
           try {
             await work((text) => (progress.textContent = text));
+            failed = false;
             box.close();
           } catch (err) {
+            failed = true;
             problem.textContent = wordingOf(err);
           } finally {
             progress.textContent = '';
@@ -203,7 +255,7 @@ function dialog({ title, content, submit, danger = false, work }) {
           }
         },
       },
-      el('h2', {}, title),
+      heading,
       content,
       problem,
       progress,
@@ -261,10 +313,24 @@ function toLocalInput(iso) {
   return new Date(at.getTime() - at.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 }
 
-/** Publishes something new, or replaces the page `share`. */
+function replacePageDialog(share) {
+  if (share.kind === 'uploaded') shareDialog(share);
+  else throw new Problem(t.errors['wrong-kind']);
+}
+
+/** Tells the person how it went and brings the list up to date. */
+async function done(text) {
+  say(text);
+  await load();
+}
+
+/** Publishes something new, or replaces the page `share`, just read from the server. */
 function shareDialog(share) {
   let chosen = [];
   let page = null;
+  /** Settles when the text of the chosen page has been read. */
+  let reading = Promise.resolve();
+  const stored = new Set();
   let slugTouched = false;
 
   const kind = el(
@@ -285,15 +351,24 @@ function shareDialog(share) {
     oninput: () => (slugTouched = slug.value !== ''),
   });
   const description = el('input', { maxlength: 300, autocomplete: 'off', value: share?.description });
-  const expires = el('input', { type: 'datetime-local', value: share?.expiresAt ? toLocalInput(share.expiresAt) : undefined });
+  const expiresBefore = share?.expiresAt ? toLocalInput(share.expiresAt) : '';
+  const expires = el('input', { type: 'datetime-local', value: expiresBefore });
   const password = el('input', { type: 'password', autocomplete: 'new-password' });
   const unprotect = el('input', { type: 'checkbox', onchange: () => (password.disabled = unprotect.checked) });
 
-  async function pick(picked) {
+  function pick(picked) {
     chosen = picked;
-    const single = chosen.length === 1 && isHtml(chosen[0]) ? chosen[0] : null;
-    page = single ? await single.text() : null;
+    page = null;
+    const single = picked.length === 1 && isHtml(picked[0]) ? picked[0] : null;
     kindField.hidden = !single || Boolean(share);
+    reading = readChosen(picked, single);
+    reading.catch(() => {}); // `publish` awaits it and says so
+  }
+
+  async function readChosen(picked, single) {
+    const html = single ? decodeHtml(await single.arrayBuffer()) : null;
+    if (chosen !== picked) return; // another file was chosen meanwhile
+    page = html;
     fill();
   }
 
@@ -309,30 +384,43 @@ function shareDialog(share) {
     if (!slugTouched) slug.value = slugify(title.value).slice(0, 80).replace(/-+$/, '');
   }
 
+  /** Replacing sends only what was edited, so the rest stays as the server has it. */
+  function recordOf(html) {
+    const lang = html === null ? '' : readPage(html).lang;
+    const expiresAt = expires.value ? new Date(expires.value).toISOString() : null;
+    const newPassword = unprotect.checked ? { password: null } : password.value ? { password: password.value } : {};
+    const text = { title: title.value.trim(), description: description.value.trim() };
+    if (!share) return { ...text, description: text.description || null, lang: lang || language, expiresAt, ...newPassword };
+    return {
+      ...(text.title !== share.title ? { title: text.title } : {}),
+      ...(text.description !== (share.description ?? '') ? { description: text.description || null } : {}),
+      ...(lang ? { lang } : {}),
+      ...(expires.value !== expiresBefore ? { expiresAt } : {}),
+      ...newPassword,
+    };
+  }
+
   async function publish(progress) {
     checkFiles(chosen);
+    await reading;
+    // Everything that can be wrong is checked before uploading anything.
+    if (!title.value.trim()) throw new Problem(t.needsTitle);
+    if (expires.value && new Date(expires.value) <= new Date()) throw new Problem(t.expiryPast);
     const asPage = page !== null && (Boolean(share) || kind.value === 'page');
     if (share && !asPage) throw new Problem(t.differentType('html'));
-    if (!share && !SLUG.test(slug.value)) throw new Problem(t.slugInvalid);
-    const record = {
-      title: title.value.trim(),
-      description: description.value.trim() || null,
-      lang: (page !== null && readPage(page).lang) || share?.lang || language,
-      expiresAt: expires.value ? new Date(expires.value).toISOString() : null,
-      ...(unprotect.checked ? { password: null } : password.value ? { password: password.value } : {}),
-    };
+    if (!share && !SLUG.test(slug.value)) throw new Problem(t.errors['slug-invalid']);
+    const record = recordOf(page);
 
     if (asPage) {
-      const body = { ...record, kind: 'uploaded', html: page };
+      const body = { ...record, html: page, ...(share ? { version: share.pageVersion } : { kind: 'uploaded', slug: slug.value }) };
       if (new Blob([JSON.stringify(body)]).size > MAX_PAGE_BYTES) throw new Problem(t.pageTooBig);
       if (share) await confirmed('PUT', pathOf('shares', share.slug), `replace-page:${share.slug}`, body);
-      else await api('POST', 'shares', { ...body, slug: slug.value });
+      else await api('POST', 'shares', body);
     } else {
-      const assets = await upload(slug.value, chosen, new Set(), progress);
+      const assets = await upload({ slug: slug.value, chosen, taken: new Set(), stored, newShare: true, progress });
       await api('POST', 'shares', { ...record, slug: slug.value, kind: 'generated', assets });
     }
-    await load();
-    say(share ? t.replaced : t.published);
+    await done(share ? t.replaced : t.published);
   }
 
   dialog({
@@ -354,16 +442,17 @@ function shareDialog(share) {
 
 function addFilesDialog(share) {
   let chosen = [];
+  const stored = new Set();
   dialog({
     title: t.addTo(share.title),
     submit: t.add,
     content: filePicker({ multiple: true, onpick: (picked) => (chosen = picked) }),
     work: async (progress) => {
       checkFiles(chosen);
-      const assets = await upload(share.slug, chosen, new Set(share.assets.map((a) => a.name)), progress);
+      const taken = new Set(share.assets.map((a) => a.name));
+      const assets = await upload({ slug: share.slug, chosen, taken, stored, progress });
       await api('POST', pathOf('shares', share.slug, 'assets'), { assets });
-      await load();
-      say(t.published);
+      await done(t.published);
     },
   });
 }
@@ -381,6 +470,7 @@ function replaceFileDialog(share, asset) {
       // The link keeps its name and its type, so the new bytes have to be of the same one.
       if (slugify(extensionOf(file.name)) !== extension) throw new Problem(t.differentType(extension));
       const { name, contentType } = asset;
+      if (/charset=utf-8/i.test(contentType) && !(await isUtf8(file))) throw new Problem(t.notUtf8(file.name));
       const { tokens } = await confirmed('POST', 'uploads', `overwrite-file:${share.slug}/${name}`, {
         slug: share.slug,
         files: [{ name, contentType, sizeBytes: file.size, overwrite: true }],
@@ -388,8 +478,7 @@ function replaceFileDialog(share, asset) {
       progress(t.uploading(1, 1));
       await put(tokens[0].uploadUrl, file, contentType);
       await api('PUT', pathOf('shares', share.slug, 'assets', name), {});
-      await load();
-      say(t.replaced);
+      await done(t.replaced);
     },
   });
 }
@@ -401,24 +490,27 @@ function removeShare(share) {
     danger: true,
     content: el('p', {}, t.confirmDeleteShare(share.title)),
     work: async () => {
-      await confirmed('DELETE', pathOf('shares', share.slug), `delete-share:${share.slug}`);
-      await load();
-      say(t.deleted);
+      await deleteShare(share);
+      await done(t.deleted);
     },
   });
 }
 
+const deleteShare = (share) => confirmed('DELETE', pathOf('shares', share.slug), `delete-share:${share.slug}`);
+
 function removeFile(share, asset) {
-  const text = share.assets.length === 1 ? t.confirmDeleteLast : t.confirmDeleteFile;
+  if (!share.assets.some((a) => a.name === asset.name)) throw new Problem(t.errors['not-found']);
+  // The last file takes the folder with it, and the passkey has to sign what really happens.
+  const isLast = share.assets.length === 1;
   dialog({
     title: t.delete,
     submit: t.delete,
     danger: true,
-    content: el('p', {}, text(asset.originalName)),
+    content: el('p', {}, (isLast ? t.confirmDeleteLast : t.confirmDeleteFile)(asset.originalName)),
     work: async () => {
-      await confirmed('DELETE', pathOf('shares', share.slug, 'assets', asset.name), `delete-file:${share.slug}/${asset.name}`);
-      await load();
-      say(t.deleted);
+      if (isLast) await deleteShare(share);
+      else await confirmed('DELETE', pathOf('shares', share.slug, 'assets', asset.name), `delete-file:${share.slug}/${asset.name}`);
+      await done(t.deleted);
     },
   });
 }
@@ -431,21 +523,30 @@ async function confirmed(method, path, action, body) {
   return api(method, path, body, { 'X-Admin-Confirmation': confirmation });
 }
 
-/** Uploads new files straight to the store and returns how to name them in the record. */
-async function upload(slug, chosen, taken, progress) {
-  const files = chosen.map((file) => ({
-    file,
-    name: assetName(file.name, taken),
-    originalName: file.name,
-    contentType: contentTypeOf(file),
-  }));
-  const { tokens } = await api('POST', 'uploads', {
-    slug,
-    files: files.map(({ file, name, contentType }) => ({ name, contentType, sizeBytes: file.size })),
-  });
-  for (const [i, { file, name, contentType }] of files.entries()) {
-    progress(t.uploading(i + 1, files.length));
-    await put(tokens.find((token) => token.name === name).uploadUrl, file, contentType);
+/**
+ * Uploads new files straight to the store and returns how to name them in the record. `stored`
+ * remembers what already arrived, because the store refuses the same name twice: trying again after
+ * a failure uploads only what is missing.
+ */
+async function upload({ slug, chosen, taken, stored, newShare = false, progress }) {
+  const files = [];
+  for (const file of chosen) {
+    const name = assetName(file.name, taken);
+    const mark = [slug, name, file.name, file.size, file.lastModified].join('/');
+    files.push({ file, name, mark, originalName: file.name, contentType: await contentTypeOf(file) });
+  }
+  const missing = files.filter(({ mark }) => !stored.has(mark));
+  if (missing.length > 0) {
+    const { tokens } = await api('POST', 'uploads', {
+      slug,
+      newShare,
+      files: missing.map(({ file, name, contentType }) => ({ name, contentType, sizeBytes: file.size })),
+    });
+    for (const [i, { file, name, mark, contentType }] of missing.entries()) {
+      progress(t.uploading(i + 1, missing.length));
+      await put(tokens.find((token) => token.name === name).uploadUrl, file, contentType);
+      stored.add(mark);
+    }
   }
   return files.map(({ name, originalName, contentType }) => ({ name, originalName, contentType }));
 }
@@ -453,7 +554,7 @@ async function upload(slug, chosen, taken, progress) {
 async function put(url, file, contentType) {
   const res = await fetch(url, { method: 'PUT', headers: { 'Content-Type': contentType }, body: file }).catch(() => null);
   if (!res) throw new Problem(t.unreachable);
-  if (!res.ok) throw new Error(`upload answered ${res.status}`);
+  if (!res.ok) throw new Problem(t.uploadRefused(file.name));
 }
 
 await load();

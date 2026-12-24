@@ -64,6 +64,7 @@ export function invalidSlugRejection(): ShareInputRejection {
     error:
       'Invalid slug. Slugs must be lowercase alphanumeric with single hyphens, and "admin", "api", "mcp" and "oauth" are reserved.',
     status: 400,
+    code: 'slug-invalid',
   };
 }
 
@@ -172,6 +173,7 @@ export async function issueUploadUrls(
       return {
         error: `Share "${slug}" is an uploaded page and cannot hold files`,
         status: 409,
+        code: 'wrong-kind',
       };
     }
     const taken = files.find((f) => !f.overwrite && existing.assets.some((a) => a.name === f.name));
@@ -179,6 +181,7 @@ export async function issueUploadUrls(
       return {
         error: `Share "${slug}" already has a file named "${taken.name}"; choose another name, delete it first, or declare overwrite`,
         status: 409,
+        code: 'file-taken',
       };
     }
   }
@@ -208,7 +211,7 @@ export function contentVersion(etag: string): string {
 
 function staleVersion(slug: string, name: string, version: string): ShareInputRejection {
   const what = name === PAGE_ASSET_NAME ? `The page "${slug}"` : `"${slug}/${name}"`;
-  return { error: `${what} changed since version ${version} was read; nothing was written`, status: 412 };
+  return { error: `${what} changed since version ${version} was read; nothing was written`, status: 412, code: 'stale' };
 }
 
 /**
@@ -232,6 +235,14 @@ async function currentEtagAt(
 /** Only write if the content is still at this version, from `contentVersion`; omit to overwrite unconditionally. */
 export type ContentWriteOptions = { ifVersion?: string };
 
+export type ReplaceShareOptions = ContentWriteOptions & {
+  /**
+   * Replace a page and nothing else, taking what `body` leaves out from the record as it is when it
+   * is written. A folder is refused, even one that took the page's place a moment ago.
+   */
+  asPagePatch?: boolean;
+};
+
 const MUTATION_ATTEMPTS = 8;
 
 /**
@@ -245,10 +256,10 @@ async function mutateShare(
   slug: string,
   change: (meta: ShareMeta) => Promise<ShareMeta | ShareInputRejection>
 ): Promise<ShareWriteResult | ShareInputRejection> {
-  if (!SLUG_REGEX.test(slug)) return { error: 'Not Found', status: 404 };
+  if (!SLUG_REGEX.test(slug)) return { error: 'Not Found', status: 404, code: 'not-found' };
   for (let attempt = 1; ; attempt++) {
     const current = await storage.readMeta(slug);
-    if (!current) return { error: 'Not Found', status: 404 };
+    if (!current) return { error: 'Not Found', status: 404, code: 'not-found' };
     const next = await change(current.meta);
     if (isRejection(next)) return next;
     try {
@@ -262,7 +273,7 @@ async function mutateShare(
 }
 
 function alreadyExists(slug: string): ShareInputRejection {
-  return { error: `Share "${slug}" already exists`, status: 409 };
+  return { error: `Share "${slug}" already exists`, status: 409, code: 'slug-taken' };
 }
 
 /**
@@ -328,19 +339,25 @@ export async function replaceShare(
   storage: StorageProvider,
   slug: string,
   body: ShareInputBody,
-  options: ContentWriteOptions = {}
+  options: ReplaceShareOptions = {}
 ): Promise<ShareWriteResult | ShareInputRejection> {
   let obsolete: string[] = [];
   // Our own page write, so a retry after a record conflict is conditional on it, not on the version read.
   let pageWritten: string | undefined;
   let databaseTurnedOn = false;
   const result = await mutateShare(storage, slug, async (existing) => {
-    const validated = await validateShareInput(slug, body, storage);
+    if (options.asPagePatch && existing.kind !== 'uploaded') {
+      return { error: `Share "${slug}" is a folder, not a page`, status: 409, code: 'wrong-kind' };
+    }
+    const { title, description, lang } = existing;
+    const input = options.asPagePatch ? { title, description, lang, ...body, kind: 'uploaded' } : body;
+    const validated = await validateShareInput(slug, input, storage);
     if (isRejection(validated)) return validated;
     if (validated.expiresAt === undefined && hasExpired(existing.expiresAt)) {
       return {
         error: `Share "${slug}" expired at ${existing.expiresAt}. Send "expiresAt" with a new date, or null to remove the expiry, to replace it.`,
         status: 409,
+        code: 'expired',
       };
     }
 
@@ -403,11 +420,11 @@ export async function replaceShare(
 }
 
 function notAFolder(slug: string): ShareInputRejection {
-  return { error: `Share "${slug}" is an uploaded page and cannot hold files`, status: 409 };
+  return { error: `Share "${slug}" is an uploaded page and cannot hold files`, status: 409, code: 'wrong-kind' };
 }
 
 function noSuchFile(slug: string, name: string): ShareInputRejection {
-  return { error: `Share "${slug}" has no file named "${name}"`, status: 404 };
+  return { error: `Share "${slug}" has no file named "${name}"`, status: 404, code: 'not-found' };
 }
 
 /**
@@ -441,6 +458,7 @@ export async function appendAssets(
       return {
         error: `Share "${slug}" already has a file named "${taken.name}"; choose another name or delete it first`,
         status: 409,
+        code: 'file-taken',
       };
     }
     const resolved: ShareAsset[] = [];
@@ -481,7 +499,7 @@ export async function replaceAssetContent(
   const refused = rejectContentType(contentType);
   if (refused) return refused;
   const before = await storage.getMeta(slug);
-  if (!before) return { error: 'Not Found', status: 404 };
+  if (!before) return { error: 'Not Found', status: 404, code: 'not-found' };
   if (before.kind !== 'generated') return notAFolder(slug);
   if (!before.assets.some((a) => a.name === name)) return noSuchFile(slug, name);
 
@@ -569,16 +587,21 @@ export type RemoveAssetResult = { meta: ShareMeta | null; shareDeleted: boolean 
 /**
  * Removes one file from a generated share. A generated share must name at least one file, so
  * removing the last one removes the share. The record is written first, so a caller that lost the
- * race to an addition sees its file in the new record instead of an empty share.
+ * race to an addition sees its file in the new record instead of an empty share. With `keepShare`
+ * the last file is refused instead.
  */
 export async function removeAsset(
   storage: StorageProvider,
   slug: string,
-  name: string
+  name: string,
+  options: { keepShare?: boolean } = {}
 ): Promise<RemoveAssetResult | ShareInputRejection> {
   const result = await mutateShare(storage, slug, async (meta) => {
     if (meta.kind !== 'generated') return notAFolder(slug);
     if (!meta.assets.some((a) => a.name === name)) return noSuchFile(slug, name);
+    if (options.keepShare && meta.assets.length === 1) {
+      return { error: `"${name}" is the only file of "${slug}"; delete the share instead`, status: 409, code: 'last-file' };
+    }
     return { ...meta, assets: meta.assets.filter((a) => a.name !== name) };
   });
   if (isRejection(result)) return result;

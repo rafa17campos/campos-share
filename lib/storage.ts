@@ -215,6 +215,8 @@ export interface StorageProvider {
   deleteBlobs(urls: string[]): Promise<void>;
   /** Every share's record, or only those whose slug starts with `slugPrefix`, filtered before any record is read. */
   listAllShares(slugPrefix?: string): Promise<ShareMeta[]>;
+  /** Size in bytes of the file called `filename` in every share that has one, by slug, from a listing alone. */
+  sizesOf(filename: string): Promise<Map<string, number>>;
   listOrphanPrefixes(olderThanMs?: number): Promise<string[]>;
 }
 
@@ -515,6 +517,20 @@ export class VercelBlobStorage implements StorageProvider {
     return results;
   }
 
+  async sizesOf(filename: string): Promise<Map<string, number>> {
+    const sizes = new Map<string, number>();
+    let cursor: string | undefined = undefined;
+    do {
+      const page: ListBlobResult = await list({ cursor, limit: 1000, token: this.token });
+      for (const b of page.blobs) {
+        const [slug, ...rest] = b.pathname.split('/');
+        if (rest.join('/') === filename) sizes.set(slug, b.size);
+      }
+      cursor = page.hasMore ? page.cursor : undefined;
+    } while (cursor);
+    return sizes;
+  }
+
   async listOrphanPrefixes(olderThanMs: number = 24 * 60 * 60 * 1000): Promise<string[]> {
     const cutoffTime = Date.now() - olderThanMs;
     const prefixMap = new Map<string, { hasMeta: boolean; oldestUpload: number }>();
@@ -725,6 +741,15 @@ export class MemoryStorage implements StorageProvider {
       }
     }
     return results;
+  }
+
+  async sizesOf(filename: string): Promise<Map<string, number>> {
+    const sizes = new Map<string, number>();
+    for (const [pathname, entry] of this.blobs) {
+      const [slug, ...rest] = pathname.split('/');
+      if (rest.join('/') === filename) sizes.set(slug, entry.data.length);
+    }
+    return sizes;
   }
 
   async listOrphanPrefixes(olderThanMs: number = 24 * 60 * 60 * 1000): Promise<string[]> {

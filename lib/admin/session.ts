@@ -15,7 +15,6 @@ import { getAdminPasskeys, getAdminSecret, getAdminSite, type AdminPasskey } fro
 
 export const SESSION_TTL_SECONDS = 60 * 60;
 export const CHALLENGE_TTL_SECONDS = 2 * 60;
-export const CONFIRMATION_TTL_SECONDS = 2 * 60;
 
 /**
  * `__Host-` makes the browser refuse the cookie unless it is Secure, for Path=/ and without Domain,
@@ -26,25 +25,32 @@ export const CHALLENGE_COOKIE = '__Host-share-admin-challenge';
 
 export type AdminSession = { id: string; passkey: AdminPasskey };
 
-/** What a challenge is for: logging in, or confirming `action` within session `sid`. */
-export type ChallengePurpose = { action: string; sid: string } | null;
+/**
+ * What a challenge confirms: `action`, within session `sid`, on the share as it was then. `state`
+ * changes with every write to the share, so a confirmation cannot be used twice, nor on something
+ * published later under the same name.
+ */
+export type ConfirmationScope = { action: string; sid: string; state: string };
+
+/** What a challenge is for: logging in (null), or confirming one action. */
+export type ChallengePurpose = ConfirmationScope | null;
 
 type Kind = 'session' | 'challenge' | 'confirmation';
 const ALG = 'HS256';
 
-async function sign(kind: Kind, claims: Record<string, unknown>, ttlSeconds: number): Promise<string> {
+async function sign(kind: Kind, claims: Record<string, unknown>, expiresAt: number): Promise<string> {
   const secret = getAdminSecret();
   if (!secret) throw new Error('ADMIN_SESSION_SECRET is not set.');
   const { origin } = getAdminSite();
-  const now = Math.floor(Date.now() / 1000);
   return new SignJWT({ ...claims, kind })
     .setProtectedHeader({ alg: ALG })
     .setIssuer(origin)
     .setAudience(`${origin}/admin`)
-    .setIssuedAt(now)
-    .setExpirationTime(now + ttlSeconds)
+    .setExpirationTime(expiresAt)
     .sign(secret);
 }
+
+const inSeconds = (ttl: number) => Math.floor(Date.now() / 1000) + ttl;
 
 async function verify(kind: Kind, token: string | null): Promise<JWTPayload | null> {
   const secret = getAdminSecret();
@@ -66,8 +72,10 @@ async function verify(kind: Kind, token: string | null): Promise<JWTPayload | nu
 
 function readCookie(request: Request, name: string): string | null {
   for (const part of (request.headers.get('cookie') ?? '').split(';')) {
-    const at = part.indexOf('=');
-    if (at > 0 && part.slice(0, at).trim() === name) return part.slice(at + 1).trim();
+    // Spaces only: `trim()` also drops characters that make it another name to the browser, one
+    // without the `__Host-` guarantees.
+    const pair = part.replace(/^ +/, '');
+    if (pair.startsWith(`${name}=`)) return pair.slice(name.length + 1);
   }
   return null;
 }
@@ -80,7 +88,7 @@ export const clearCookie = (name: string) => cookie(name, '', 0);
 
 export async function createSessionCookie(passkey: AdminPasskey): Promise<string> {
   const sid = crypto.randomBytes(16).toString('base64url');
-  return cookie(SESSION_COOKIE, await sign('session', { sid, pk: passkey.id }, SESSION_TTL_SECONDS), SESSION_TTL_SECONDS);
+  return cookie(SESSION_COOKIE, await sign('session', { sid, pk: passkey.id }, inSeconds(SESSION_TTL_SECONDS)), SESSION_TTL_SECONDS);
 }
 
 export async function readSession(request: Request): Promise<AdminSession | null> {
@@ -92,23 +100,38 @@ export async function readSession(request: Request): Promise<AdminSession | null
 
 export async function createChallenge(purpose: ChallengePurpose): Promise<{ challenge: string; setCookie: string }> {
   const challenge = crypto.randomBytes(32).toString('base64url');
-  const token = await sign('challenge', { challenge, ...(purpose ?? {}) }, CHALLENGE_TTL_SECONDS);
+  const token = await sign('challenge', { challenge, ...(purpose ?? {}) }, inSeconds(CHALLENGE_TTL_SECONDS));
   return { challenge, setCookie: cookie(CHALLENGE_COOKIE, token, CHALLENGE_TTL_SECONDS) };
 }
 
-export async function readChallenge(request: Request): Promise<{ challenge: string; purpose: ChallengePurpose } | null> {
+const readScope = (payload: JWTPayload): ConfirmationScope => ({
+  action: String(payload.action),
+  sid: String(payload.sid),
+  state: String(payload.state),
+});
+
+export type PendingChallenge = { challenge: string; purpose: ChallengePurpose; expiresAt: number };
+
+export async function readChallenge(request: Request): Promise<PendingChallenge | null> {
   const payload = await verify('challenge', readCookie(request, CHALLENGE_COOKIE));
   if (!payload) return null;
-  const purpose =
-    payload.action === undefined ? null : { action: String(payload.action), sid: String(payload.sid) };
-  return { challenge: String(payload.challenge), purpose };
+  return {
+    challenge: String(payload.challenge),
+    purpose: payload.action === undefined ? null : readScope(payload),
+    expiresAt: Number(payload.exp),
+  };
 }
 
-export function createConfirmation(purpose: { action: string; sid: string }): Promise<string> {
-  return sign('confirmation', purpose, CONFIRMATION_TTL_SECONDS);
+/** Lives as long as the challenge it answers, so signing late or twice buys no extra time. */
+export function createConfirmation(scope: ConfirmationScope, passkey: AdminPasskey, expiresAt: number): Promise<string> {
+  return sign('confirmation', { ...scope, pk: passkey.id }, expiresAt);
 }
 
-export async function isConfirmed(token: string | null, session: AdminSession, action: string): Promise<boolean> {
+/** The passkey that confirmed exactly `scope`, or null. */
+export async function readConfirmation(token: string | null, scope: ConfirmationScope): Promise<AdminPasskey | null> {
   const payload = await verify('confirmation', token);
-  return payload !== null && payload.sid === session.id && payload.action === action;
+  if (!payload) return null;
+  const given = readScope(payload);
+  if (given.sid !== scope.sid || given.action !== scope.action || given.state !== scope.state) return null;
+  return getAdminPasskeys().find((p) => p.id === payload.pk) ?? null;
 }

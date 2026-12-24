@@ -1,4 +1,4 @@
-import { el, usePasskey } from './common.js';
+import { el, usePasskey, wordingOf } from './common.js';
 import { t } from './messages.js';
 
 const status = el('p', { class: 'error', role: 'alert' });
@@ -11,7 +11,7 @@ async function login() {
     await usePasskey();
     location.reload();
   } catch (err) {
-    status.textContent = err.message === 'Passkey not accepted' ? t.loginFailed : err.message;
+    status.textContent = wordingOf(err);
     button.disabled = false;
   }
 }

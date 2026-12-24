@@ -9,18 +9,20 @@ process.env.MCP_OAUTH_SECRET = 'test-oauth-signing-secret-with-enough-length-012
 process.env.MCP_LOGIN_PASSPHRASE_HASH = 'scrypt$N=32768$r=8$p=1$aa$bb';
 
 import { SignJWT } from 'jose';
-import { adminLoginLimiter, handleAdmin } from '../lib/admin/handlers.ts';
+import * as adminRoute from '../app/admin/[[...path]]/route.ts';
+import { adminLoginLimiter } from '../lib/admin/handlers.ts';
 import { GET as handleListShares } from '../app/api/shares/route.ts';
 import { signAccessToken, verifyAccessToken } from '../lib/oauth/tokens.ts';
-import { createShare, isRejection } from '../lib/shares.ts';
-import { MemoryStorage, setStorageForTesting } from '../lib/storage.ts';
+import { appendAssets, createShare, isRejection } from '../lib/shares.ts';
+import { MemoryStorage, UPLOAD_ENDPOINT, VercelBlobStorage, setStorageForTesting } from '../lib/storage.ts';
 
 const BASE = 'https://share.example.invalid';
 const SECRET = 'test-admin-session-secret-with-enough-length-0123456789';
 const SESSION = '__Host-share-admin';
 const CHALLENGE = '__Host-share-admin-challenge';
 const { info } = console;
-console.info = () => {};
+const logged = [];
+console.info = (line) => logged.push(line);
 test.after(() => (console.info = info));
 
 /* ------------------------------------------------------------------------------------------ */
@@ -64,6 +66,7 @@ function configure(passkeys = [owner, phone]) {
   process.env.ADMIN_SESSION_SECRET = SECRET;
   process.env.ADMIN_PASSKEYS = JSON.stringify(passkeys.map((p) => p.entry));
   adminLoginLimiter.reset();
+  logged.length = 0;
   const storage = new MemoryStorage();
   setStorageForTesting(storage);
   return storage;
@@ -74,7 +77,7 @@ class Browser {
   cookies = new Map();
 
   async send(method, path, body, headers = {}) {
-    const res = await handleAdmin(
+    const res = await adminRoute[method](
       new Request(`${BASE}${path}`, {
         method,
         headers: {
@@ -98,6 +101,11 @@ class Browser {
     const options = await this.send('POST', '/admin/api/passkey/options', action ? { action } : {});
     const { challenge } = await options.json();
     return this.send('POST', '/admin/api/passkey/verify', signWith(passkey, challenge, change));
+  }
+
+  /** The version of the page as the panel reads it before replacing it. */
+  async versionOf(slug) {
+    return (await (await this.send('GET', `/admin/api/shares/${slug}`)).json()).pageVersion;
   }
 
   async confirm(action, passkey = owner) {
@@ -166,13 +174,19 @@ test('a weak, reused or malformed configuration is an error, not an open or sile
   configure();
   process.env.ADMIN_SESSION_SECRET = 'short';
   await assert.rejects(new Browser().send('GET', '/admin'), /at least 32/);
-  process.env.ADMIN_SESSION_SECRET = process.env.MCP_OAUTH_SECRET;
-  await assert.rejects(new Browser().send('GET', '/admin'), /must not reuse MCP_OAUTH_SECRET/);
+  for (const name of ['BLOB_READ_WRITE_TOKEN', 'MCP_LOGIN_PASSPHRASE_HASH', 'MCP_OAUTH_SECRET', 'MCP_STATIC_TOKEN', 'SHARE_API_TOKEN', 'SHARE_COOKIE_SECRET']) {
+    const before = process.env[name];
+    process.env[name] = process.env.ADMIN_SESSION_SECRET = `${name}-used-twice-and-long-enough-to-pass`;
+    await assert.rejects(new Browser().send('GET', '/admin'), new RegExp(`must not reuse ${name}`));
+    if (before === undefined) delete process.env[name];
+    else process.env[name] = before;
+  }
   process.env.ADMIN_SESSION_SECRET = SECRET;
   // The public half of a throwaway 1024-bit RSA key, too short to be accepted.
   const weak =
     'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDUFK9BK5DajFVM_DkL8ggjASlAZn7WHwrMKUYe_PPA1HZa-szLqePxnGcQSJ8AO_fWqC7GI_w-T3O1Y4c_bENcKl1xyLRwKUDs_644rSWydgCo0ZKuHR7mkld3i2mLhLNKnX6wuS4nOFFNqwUvSGv_yEYrd2xnaiijvLfOn8Ul5QIDAQAB';
-  for (const bad of ['{', '{}', '[{}]', '[{"id":"abcdefghijklmnop","publicKey":"AAAA"}]', JSON.stringify([{ id: owner.id, publicKey: weak }])]) {
+  const p384 = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' }).publicKey.export({ format: 'der', type: 'spki' });
+  for (const bad of [JSON.stringify([{ id: owner.id, publicKey: p384.toString('base64url') }]), '{', '{}', '[{}]', '[{"id":"abcdefghijklmnop","publicKey":"AAAA"}]', JSON.stringify([{ id: owner.id, publicKey: weak }])]) {
     process.env.ADMIN_PASSKEYS = bad;
     await assert.rejects(new Browser().send('GET', '/admin'), /ADMIN_PASSKEYS/, bad);
   }
@@ -337,9 +351,23 @@ test('a write from any other page is refused, session or not', async () => {
     { origin: 'https://other.example.invalid', 'sec-fetch-site': 'same-site' },
     { origin: 'null' }, // an uploaded page, sandboxed
     { origin: BASE, 'sec-fetch-site': 'cross-site' },
+    { origin: BASE, 'sec-fetch-site': 'same-site' },
+    { origin: '' }, // none at all
   ]) {
-    assert.equal((await browser.send('POST', '/admin/api/shares', body, headers)).status, 403, JSON.stringify(headers));
+    for (const [method, path, sent] of [
+      ['POST', '/admin/api/shares', body],
+      ['PUT', '/admin/api/shares/pagina', body],
+      ['DELETE', '/admin/api/shares/pagina'],
+      ['POST', '/admin/api/passkey/options', {}],
+      ['POST', '/admin/api/logout', {}],
+    ]) {
+      const res = await browser.send(method, path, sent, headers);
+      assert.equal(res.status, 403, `${method} ${path} ${JSON.stringify(headers)}`);
+      // The gate itself, not the missing confirmation further in.
+      assert.equal((await res.json()).code, 'forbidden');
+    }
   }
+  assert.ok(browser.cookies.has(SESSION));
   assert.equal((await storage.listAllShares()).length, 0);
 });
 
@@ -404,7 +432,7 @@ test('deleting, overwriting and replacing need a passkey signature for exactly t
   await seedPage(storage, 'otra');
   await seedFolder(storage);
   const browser = await loggedIn();
-  const newPage = { title: 'Dos', lang: 'es', html: '<p>dos</p>' };
+  const newPage = { title: 'Dos', lang: 'es', html: '<p>dos</p>', version: await browser.versionOf('pagina') };
   const overwrite = { slug: 'carpeta', files: [{ name: 'a.txt', contentType: 'text/plain', sizeBytes: 3, overwrite: true }] };
   const steps = [
     ['PUT', '/admin/api/shares/pagina', newPage, 'replace-page:pagina'],
@@ -468,14 +496,183 @@ test('replacing a page keeps its password unless told otherwise, and cannot turn
   await seedPage(storage, 'pagina', { password: 'una contraseña' });
   await seedFolder(storage);
   const browser = await loggedIn();
-  const body = { title: 'T', lang: 'es', html: '<p>x</p>', expiresAt: null };
-  await browser.send('PUT', '/admin/api/shares/pagina', body, await browser.confirm('replace-page:pagina'));
+  const replace = async (slug, extra = {}) =>
+    browser.send(
+      'PUT',
+      `/admin/api/shares/${slug}`,
+      { html: '<p>x</p>', version: (await browser.versionOf(slug)) ?? 'none', ...extra },
+      await browser.confirm(`replace-page:${slug}`)
+    );
+  assert.equal((await replace('pagina')).status, 200);
   assert.ok((await storage.getMeta('pagina')).passwordHash);
-  await browser.send('PUT', '/admin/api/shares/pagina', { ...body, password: null }, await browser.confirm('replace-page:pagina'));
+  assert.equal((await replace('pagina', { password: null })).status, 200);
   assert.equal((await storage.getMeta('pagina')).passwordHash, null);
-  const folder = await browser.send('PUT', '/admin/api/shares/carpeta', body, await browser.confirm('replace-page:carpeta'));
+  const folder = await replace('carpeta', { kind: 'uploaded' });
   assert.equal(folder.status, 409);
+  assert.equal((await folder.json()).code, 'wrong-kind');
   assert.equal((await storage.getMeta('carpeta')).kind, 'generated');
+});
+
+test('replacing a page changes only what was sent, on the record as it is now', async () => {
+  const storage = configure();
+  const expiresAt = '2099-01-01T00:00:00.000Z';
+  await seedPage(storage, 'pagina', { description: 'Una', lang: 'pt' });
+  const browser = await loggedIn();
+  const version = await browser.versionOf('pagina');
+  // Another client sets an expiry and a title after the panel read the share.
+  const current = await storage.readMeta('pagina');
+  await storage.saveMeta('pagina', { ...current.meta, title: 'Cambiado', expiresAt }, { ifMatch: current.etag });
+
+  const send = async (body) => browser.send('PUT', '/admin/api/shares/pagina', body, await browser.confirm('replace-page:pagina'));
+  assert.equal((await send({ html: '<p>dos</p>' })).status, 400, 'a version is required');
+  assert.equal((await send({ html: '<p>dos</p>', version })).status, 200);
+  const { title, description, lang, ...meta } = await storage.getMeta('pagina');
+  assert.deepEqual([title, description, lang, meta.expiresAt], ['Cambiado', 'Una', 'pt', expiresAt]);
+
+  const stale = await send({ html: '<p>tres</p>', version });
+  assert.equal(stale.status, 412, 'the page is not the one that was read');
+  assert.equal((await stale.json()).code, 'stale');
+  assert.equal(await pageText(storage, 'pagina'), '<p>dos</p>');
+});
+
+test('replacing an expired page does not bring it back without a new date', async () => {
+  const storage = configure();
+  await seedPage(storage, 'pagina', { expiresAt: '2020-01-01T00:00:00Z' });
+  const browser = await loggedIn();
+  const version = await browser.versionOf('pagina');
+  const send = async (extra) =>
+    browser.send('PUT', '/admin/api/shares/pagina', { html: '<p>dos</p>', version, ...extra }, await browser.confirm('replace-page:pagina'));
+  const refused = await send({});
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).code, 'expired');
+  assert.equal((await send({ expiresAt: null })).status, 200);
+});
+
+test('a confirmation dies with the share as it was: used once, and not on what is published later', async () => {
+  const storage = configure();
+  await seedPage(storage);
+  const browser = await loggedIn();
+  const headers = await browser.confirm('delete-share:pagina');
+  assert.equal((await browser.send('DELETE', '/admin/api/shares/pagina', undefined, headers)).status, 200);
+  await new Promise((r) => setTimeout(r, 2)); // published a moment later
+  await seedPage(storage);
+  const again = await browser.send('DELETE', '/admin/api/shares/pagina', undefined, headers);
+  assert.equal(again.status, 403);
+  assert.equal((await again.json()).code, 'unconfirmed');
+
+  const replace = await browser.confirm('replace-page:pagina');
+  const send = async (html) => browser.send('PUT', '/admin/api/shares/pagina', { html, version: await browser.versionOf('pagina') }, replace);
+  assert.equal((await send('<p>dos</p>')).status, 200);
+  assert.equal((await send('<p>tres</p>')).status, 403);
+});
+
+test('a confirmation ends with its challenge, however late it was signed', async (t) => {
+  const storage = configure();
+  await seedPage(storage);
+  const browser = await loggedIn();
+  const { challenge } = await (await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:pagina' })).json();
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: start + 110 * 1000 });
+  const { confirmation } = await (await browser.send('POST', '/admin/api/passkey/verify', signWith(owner, challenge))).json();
+  t.mock.timers.setTime(start + 125 * 1000);
+  const res = await browser.send('DELETE', '/admin/api/shares/pagina', undefined, { 'x-admin-confirmation': confirmation });
+  assert.equal(res.status, 403);
+});
+
+test('only a signed confirmation confirms: neither the challenge nor the session will do', async () => {
+  const storage = configure();
+  await seedPage(storage);
+  const browser = await loggedIn();
+  await browser.send('POST', '/admin/api/passkey/options', { action: 'delete-share:pagina' });
+  for (const token of [browser.cookies.get(CHALLENGE), browser.cookies.get(SESSION)]) {
+    const res = await browser.send('DELETE', '/admin/api/shares/pagina', undefined, { 'x-admin-confirmation': token });
+    assert.equal(res.status, 403);
+  }
+  assert.ok(await storage.getMeta('pagina'));
+});
+
+test('the last file of a folder is not deleted as if it were just a file', async () => {
+  const storage = configure();
+  await seedFolder(storage, 'carpeta', ['a.txt']);
+  const browser = await loggedIn();
+  const res = await browser.send('DELETE', '/admin/api/shares/carpeta/assets/a.txt', undefined, await browser.confirm('delete-file:carpeta/a.txt'));
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, 'last-file');
+  assert.ok(await storage.getMeta('carpeta'));
+});
+
+test('files for a new share are refused when the share already exists', async () => {
+  const storage = configure();
+  await seedFolder(storage);
+  const browser = await loggedIn();
+  const body = { slug: 'carpeta', files: [{ name: 'z.txt', contentType: 'text/plain', sizeBytes: 1 }] };
+  const refused = await browser.send('POST', '/admin/api/uploads', { ...body, newShare: true });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).code, 'slug-taken');
+  assert.equal((await browser.send('POST', '/admin/api/uploads', body)).status, 200, 'adding to it is another thing');
+});
+
+test('one share is read as it is now, and only if it exists', async () => {
+  const storage = configure();
+  await seedPage(storage, 'pagina', { password: 'una contraseña' });
+  await seedFolder(storage);
+  const browser = await loggedIn();
+  const text = await (await browser.send('GET', '/admin/api/shares/pagina')).text();
+  assert.doesNotMatch(text, /passwordHash|scrypt/);
+  assert.ok(JSON.parse(text).pageVersion);
+  assert.equal((await appendAssets(storage, 'carpeta', [])).status, 400);
+  assert.equal((await (await browser.send('GET', '/admin/api/shares/carpeta')).json()).pageVersion, null);
+  for (const slug of ['nada', '..%2Fx', 'admin']) assert.equal((await browser.send('GET', `/admin/api/shares/${slug}`)).status, 404, slug);
+});
+
+test('a share called admin from before the panel can still be deleted', async () => {
+  const storage = configure();
+  await seedPage(storage);
+  const { rev, ...meta } = await storage.getMeta('pagina');
+  await storage.saveMeta('admin', { ...meta, slug: 'admin' });
+  const browser = await loggedIn();
+  assert.equal((await browser.send('DELETE', '/admin/api/shares/admin', undefined, await browser.confirm('delete-share:admin'))).status, 200);
+  assert.equal(await storage.getMeta('admin'), null);
+});
+
+test('every login and write is logged with its passkey and how it ended, and never with content', async () => {
+  const storage = configure();
+  await seedFolder(storage);
+  const browser = await loggedIn();
+  const page = { slug: 'nueva', title: 'Título privado', lang: 'es', kind: 'uploaded', html: '<p>secreto</p>', password: 'contraseña privada' };
+  await browser.send('POST', '/admin/api/shares', page);
+  await browser.send('POST', '/admin/api/shares', page);
+  await browser.send('DELETE', '/admin/api/shares/nueva');
+  await browser.send('DELETE', '/admin/api/shares/nueva', undefined, await browser.confirm('delete-share:nueva', phone));
+  await browser.send('POST', '/admin/api/uploads', { slug: 'carpeta', files: [{ name: 'c.txt', contentType: 'text/plain', sizeBytes: 1 }] });
+  await browser.prove(stranger);
+  assert.deepEqual(logged.map((line) => Object.values(JSON.parse(line))), [
+    ['login', 'laptop', 200],
+    ['create-share:nueva', 'laptop', 201],
+    ['create-share:nueva', 'laptop', 409],
+    ['delete-share:nueva', 'phone', 200], // whoever signed it, not whoever logged in
+    ['upload-files:carpeta', 'laptop', 200],
+    ['passkey', 'laptop', 401],
+  ]);
+  assert.doesNotMatch(logged.join(), /privad|secreto/);
+});
+
+test('a write that breaks is logged as well', async () => {
+  const storage = configure();
+  const browser = await loggedIn();
+  storage.saveMeta = async () => {
+    throw new Error('the store is down');
+  };
+  await assert.rejects(browser.send('POST', '/admin/api/shares', { slug: 'nueva', title: 'T', lang: 'es', kind: 'uploaded', html: 'x' }));
+  assert.deepEqual(JSON.parse(logged.at(-1)), { admin: 'create-share:nueva', passkey: 'laptop', status: 500 });
+});
+
+test('a cookie whose name only looks like ours is not ours', async () => {
+  configure();
+  const token = (await loggedIn()).cookies.get(SESSION);
+  const status = async (cookie) => (await new Browser().send('GET', '/admin/api/shares', undefined, { cookie })).status;
+  assert.equal(await status(`a=1; ${SESSION}=${token}`), 200);
+  for (const name of [` ${SESSION}`, `${SESSION} `, `x${SESSION}`]) assert.equal(await status(`a=1; ${name}=${token}`), 401, JSON.stringify(name));
 });
 
 /* ------------------------------------------------------------------------------------------ */
@@ -495,10 +692,32 @@ test('the pages run only their own scripts, cannot be framed and are never cache
     assert.match(csp, /frame-ancestors 'none'/);
     assert.doesNotMatch(csp, /unsafe|script-src[^;]*'self'/);
     assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
+    assert.match(res.headers.get('x-robots-tag'), /noindex/);
     const [, scriptNonce] = (await res.text()).match(/<script type="module" src="\/admin\/[a-z]+\.js" nonce="([^"]+)"/);
     assert.equal(scriptNonce, nonce);
   }
   assert.equal(nonces.size, 3);
+});
+
+test('the pages may upload to where the store really sends them', async (t) => {
+  configure();
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    requests.push(new URL(input).pathname);
+    const { pathname, operations, validUntil } = JSON.parse(init.body);
+    const claims = { storeId: 'store123', ownerId: 'o', pathname, operations, validUntil, iat: Date.now() };
+    const delegationToken = `${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`;
+    return Response.json({ delegationToken, clientSigningToken: 'signing-key' });
+  });
+  const files = [{ name: 'a.txt', contentType: 'text/plain', sizeBytes: 1 }];
+  const { tokens } = await new VercelBlobStorage('vercel_blob_rw_store123_secret').createUploadTokens('carpeta', files);
+  assert.equal(requests.length, 1);
+  assert.ok(tokens[0].uploadUrl.startsWith(UPLOAD_ENDPOINT), tokens[0].uploadUrl);
+  const csp = (await (await loggedIn()).send('GET', '/admin')).headers.get('content-security-policy');
+  assert.ok(csp.match(/connect-src ([^;]+)/)[1].split(' ').includes(UPLOAD_ENDPOINT));
 });
 
 test('no answer under /admin may be cached, errors included', async () => {

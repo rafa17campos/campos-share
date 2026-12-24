@@ -20,6 +20,15 @@ export type AdminPasskey = {
   key: KeyObject;
 };
 
+const OTHER_SECRETS = [
+  'BLOB_READ_WRITE_TOKEN',
+  'MCP_LOGIN_PASSPHRASE_HASH',
+  'MCP_OAUTH_SECRET',
+  'MCP_STATIC_TOKEN',
+  'SHARE_API_TOKEN',
+  'SHARE_COOKIE_SECRET',
+];
+
 /** The key that signs everything the panel hands out, or null when the panel is off. */
 export function getAdminSecret(): Uint8Array | null {
   const secret = process.env.ADMIN_SESSION_SECRET?.trim();
@@ -28,7 +37,7 @@ export function getAdminSecret(): Uint8Array | null {
     throw new Error('ADMIN_SESSION_SECRET must be at least 32 characters long.');
   }
   // One leaked secret must not open two doors.
-  for (const other of ['MCP_OAUTH_SECRET', 'SHARE_COOKIE_SECRET', 'SHARE_API_TOKEN', 'MCP_STATIC_TOKEN']) {
+  for (const other of OTHER_SECRETS) {
     if (process.env[other]?.trim() === secret) {
       throw new Error(`ADMIN_SESSION_SECRET must not reuse ${other}.`);
     }

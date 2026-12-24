@@ -18,6 +18,13 @@ export function el(tag, props = {}, ...children) {
 /** A failure already worded for the person looking at the page. */
 export class Problem extends Error {}
 
+/** What to tell the person about any failure; the unexpected ones go to the console as well. */
+export function wordingOf(err) {
+  if (err instanceof Problem) return err.message;
+  console.error(err);
+  return t.failed;
+}
+
 export async function api(method, path, body, headers = {}) {
   let res;
   try {
@@ -31,9 +38,9 @@ export async function api(method, path, body, headers = {}) {
   }
   const answer = await res.json().catch(() => null);
   if (res.ok) return answer;
-  if (res.status === 401 && !path.startsWith('passkey/verify')) throw new Problem(t.sessionOver);
-  if (res.status === 409) throw new Problem(t.taken);
-  throw new Problem(answer?.error ?? t.failed);
+  const wording = t.errors[answer?.code] ?? t.failed;
+  // The one code that covers many reasons: the server's own words, in English, say which.
+  throw new Problem(answer?.code === 'invalid' ? `${wording} (${answer.error})` : wording);
 }
 
 export const encode = (buffer) =>

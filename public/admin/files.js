@@ -21,10 +21,37 @@ const TEXT = /^(text\/|application\/(json|xml|x-yaml)$)/;
 
 export const extensionOf = (name) => (name.includes('.') ? name.split('.').pop().toLowerCase() : '');
 
-/** Text is declared as UTF-8: without it browsers guess, and accents break. */
-export function contentTypeOf(file) {
+function decodeAs(label, bytes) {
+  try {
+    return new TextDecoder(label, { fatal: true }).decode(bytes);
+  } catch {
+    return null; // not that encoding, or not one the browser knows
+  }
+}
+
+export const isUtf8 = async (file) => decodeAs('utf-8', await file.arrayBuffer()) !== null;
+
+/** Text is declared as UTF-8 when it is: undeclared, browsers guess and accents break; wrongly declared, they break too. */
+export async function contentTypeOf(file) {
   const type = (TYPES[extensionOf(file.name)] ?? file.type) || 'application/octet-stream';
-  return TEXT.test(type) ? `${type}; charset=utf-8` : type;
+  return TEXT.test(type) && (await isUtf8(file)) ? `${type}; charset=utf-8` : type;
+}
+
+/**
+ * The text of an HTML file, which is published as UTF-8 whatever it was saved as. The order is the
+ * browser's (byte order mark, then the declared charset), except that valid UTF-8 always wins.
+ */
+export function decodeHtml(buffer) {
+  const bytes = new Uint8Array(buffer);
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes);
+  const utf8 = decodeAs('utf-8', bytes);
+  if (utf8 !== null) return utf8;
+  const head = new TextDecoder('windows-1252').decode(bytes.subarray(0, 1024));
+  const declared = head.match(/<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)/i)?.[1] ?? '';
+  // A declaration readable as plain bytes cannot be true if it says UTF-16.
+  const text = /^utf-?16/i.test(declared) ? null : decodeAs(declared, bytes);
+  return text ?? new TextDecoder('windows-1252').decode(bytes);
 }
 
 export function slugify(text) {
