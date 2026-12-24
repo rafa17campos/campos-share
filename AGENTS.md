@@ -56,7 +56,7 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
   * `__meta.json` is the sole source of truth. Link expiry is a date comparison at read time; password protection is a constant-time scrypt hash comparison at read time.
   * Adding a feature that requires a database requires reopening this architectural decision first.
 * **Record writes are conditional**:
-  * `lib/shares.ts` changes a share through `mutateShare`: read the record with its ETag, compute the new record, `saveMeta` with `ifMatch`, retry on `MetaConflictError`. Adding, replacing, syncing and removing a single file all go through it. A write that starts from a read and saves unconditionally is a bug, because Blob has no transactions and the other caller's change would vanish.
+  * `lib/shares.ts` changes a share through `mutateShare`: read the record with its ETag, compute the new record, `saveMeta` with `ifMatch`, retry on `MetaConflictError`. Adding, replacing, syncing and removing a single file all go through it. A write that starts from a read and saves unconditionally is a bug, because Blob has no transactions and the other caller's change would vanish. Creating a share is the same rule from nothing: `saveMeta` with `ifAbsent`, and the page's HTML only once the record has claimed the slug.
   * Prune blobs after the record is written, never before, so a write that loses the race deletes nothing.
 * **Single Storage Module (Repatriation Escape Hatch)**:
   * `@vercel/blob` must ONLY be imported and called inside `lib/storage.ts`.

@@ -15,6 +15,8 @@ import { PAGE_DB_ASSET_NAME, listDocuments, writeDocument, deleteDocument } from
 
 const STORE = 'store123';
 const TOKEN = `vercel_blob_rw_${STORE}_secret`;
+/** What the fake Blob should get wrong next. */
+const faults = { loseNextPutAnswer: false };
 
 /**
  * Enough of Vercel Blob to run VercelBlobStorage against: the API (head, put with ifMatch and
@@ -71,6 +73,10 @@ async function fakeBlob() {
       }
       const blob = { data: body, contentType: req.headers['x-content-type'] || 'application/octet-stream', etag: etagOf(body) };
       blobs.set(pathname, blob);
+      if (faults.loseNextPutAnswer) {
+        faults.loseNextPutAnswer = false;
+        return json(res, 400, { error: { code: 'bad_request', message: 'This blob already exists' } });
+      }
       return json(res, 200, { url: '', downloadUrl: '', pathname, contentType: blob.contentType, contentDisposition: '', etag: blob.etag });
     }
     if (host === `${STORE}.private.blob.vercel-storage.com` && req.method === 'GET') {
@@ -192,4 +198,18 @@ test('assets are downloaded uncompressed, so their size and ETag are the blob\'s
   const read = await storage.getAsset('docs', 'nota.md');
   assert.equal(read.size, Buffer.byteLength(body), 'Content-Length is the real size');
   assert.equal(await new Response(read.stream).text(), body);
+});
+
+test('a create-only save refuses a slug that has a record, and recognises its own after a retry', async () => {
+  await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  const meta = { slug: 'uno', title: 'primero', lang: 'es', createdAt: '2026-12-24T00:00:00.000Z', kind: 'uploaded', assets: [] };
+  await storage.saveMeta('uno', meta, { ifAbsent: true });
+  await assert.rejects(storage.saveMeta('uno', { ...meta, title: 'segundo' }, { ifAbsent: true }), MetaConflictError);
+  assert.equal((await storage.getMeta('uno')).title, 'primero');
+
+  // The SDK retries: the first attempt was stored, its answer got lost, the second one says "exists".
+  faults.loseNextPutAnswer = true;
+  await storage.saveMeta('dos', { ...meta, slug: 'dos' }, { ifAbsent: true });
+  assert.equal((await storage.getMeta('dos')).title, 'primero');
 });

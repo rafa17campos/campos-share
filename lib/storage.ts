@@ -188,6 +188,8 @@ function isNotFound(err: unknown): boolean {
 export interface SaveMetaOptions {
   /** Write only if the record still carries this ETag; otherwise throw `MetaConflictError`. */
   ifMatch?: string;
+  /** Write only if the slug has no record yet; otherwise throw `MetaConflictError`. */
+  ifAbsent?: boolean;
 }
 
 export interface StorageProvider {
@@ -291,12 +293,13 @@ export class VercelBlobStorage implements StorageProvider {
 
   async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<void> {
     const metaPath = `${slug}/__meta.json`;
+    const body = serializeMeta(meta);
     try {
-      await put(metaPath, serializeMeta(meta), {
+      await put(metaPath, body, {
         access: BLOB_ACCESS,
         contentType: 'application/json; charset=utf-8',
         addRandomSuffix: false,
-        allowOverwrite: true,
+        allowOverwrite: !options.ifAbsent,
         cacheControlMaxAge: BLOB_CACHE_MAX_AGE_SECONDS,
         token: this.token,
         ...(options.ifMatch ? { ifMatch: options.ifMatch } : {}),
@@ -304,6 +307,15 @@ export class VercelBlobStorage implements StorageProvider {
     } catch (err: unknown) {
       if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') {
         throw new MetaConflictError(slug);
+      }
+      // As in putAsset, a create-only put onto an existing record has no error of its own. The SDK
+      // retries, so the record found may be the one just written: `rev` tells it apart.
+      if (options.ifAbsent) {
+        const now = await this.fetchBytes(metaPath).catch(() => null);
+        if (now) {
+          if (new TextDecoder().decode(now) === body) return;
+          throw new MetaConflictError(slug);
+        }
       }
       throw err;
     }
@@ -571,6 +583,7 @@ export class MemoryStorage implements StorageProvider {
       const current = this.blobs.get(`${slug}/__meta.json`);
       if (!current || memoryEtag(current.data) !== options.ifMatch) throw new MetaConflictError(slug);
     }
+    if (options.ifAbsent && this.blobs.has(`${slug}/__meta.json`)) throw new MetaConflictError(slug);
     const data = new TextEncoder().encode(serializeMeta(meta));
     this.blobs.set(`${slug}/__meta.json`, {
       data,

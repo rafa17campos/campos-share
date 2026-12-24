@@ -12,7 +12,6 @@
 import {
   AssetConflictError,
   MetaConflictError,
-  isReservedAssetName,
   type ShareAsset,
   type ShareMeta,
   type StorageProvider,
@@ -27,13 +26,17 @@ import {
   SLUG_REGEX,
   hasExpired,
   isRejection,
+  isValidAssetName,
   readSha256,
+  rejectContentType,
+  rejectFile,
   validateShareInput,
+  type DeclaredFile,
   type ShareInputBody,
   type ShareInputRejection,
 } from './shareInput.ts';
 
-export { SLUG_REGEX, hasExpired, isRejection };
+export { SLUG_REGEX, hasExpired, isRejection, isValidAssetName };
 export type { ShareInputRejection };
 
 /** Largest single upload the service accepts, enforced by the presigned URL constraints. */
@@ -62,17 +65,6 @@ export function invalidSlugRejection(): ShareInputRejection {
       'Invalid slug. Slugs must be lowercase alphanumeric with single hyphens, and "admin", "api", "mcp" and "oauth" are reserved.',
     status: 400,
   };
-}
-
-/** Whether an asset name can be stored and served: no traversal, no absolute path, no reserved segment. */
-export function isValidAssetName(name: unknown): name is string {
-  if (typeof name !== 'string' || name.length === 0 || name.length > 255) return false;
-  if (name.includes('..') || name.startsWith('/') || name.endsWith('/')) return false;
-  if (name.includes('\\')) return false;
-  for (let i = 0; i < name.length; i++) {
-    if (name.charCodeAt(i) < 32) return false;
-  }
-  return !isReservedAssetName(name);
 }
 
 export function shareUrl(slug: string): string {
@@ -161,18 +153,8 @@ export async function issueUploadUrls(
     return { error: 'At least one file must be declared in files array', status: 400 };
   }
   for (const f of files) {
-    if (!f.name || typeof f.name !== 'string' || !f.contentType || typeof f.contentType !== 'string') {
-      return { error: 'Each file must specify a valid name and contentType', status: 400 };
-    }
-    if (isReservedAssetName(f.name)) {
-      return {
-        error: `Asset name "${f.name}" contains a reserved prefix ("__"). File segments starting with "__" are reserved.`,
-        status: 400,
-      };
-    }
-    if (!isValidAssetName(f.name)) {
-      return { error: `Asset name "${f.name}" is not a valid file name`, status: 400 };
-    }
+    const refused = rejectFile(f);
+    if (refused) return refused;
     if (typeof f.sizeBytes !== 'number' || !Number.isFinite(f.sizeBytes) || f.sizeBytes <= 0) {
       return { error: `File "${f.name}" must specify a positive numeric sizeBytes`, status: 400 };
     }
@@ -210,8 +192,6 @@ export type ShareWriteResult = {
   /** For a replaced page, the version of the document just written, from `contentVersion`. */
   pageVersion?: string;
 };
-
-type AssetAddition = { name: string; originalName?: string; contentType: string; sha256?: string };
 
 export function sha256Hex(data: Buffer | Uint8Array | string): string {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -281,9 +261,14 @@ async function mutateShare(
   }
 }
 
+function alreadyExists(slug: string): ShareInputRejection {
+  return { error: `Share "${slug}" already exists`, status: 409 };
+}
+
 /**
- * Creates a share from validated input. The record is written last, so the share only becomes
- * visible once every file it names exists.
+ * Creates a share from validated input. Every file it names has to exist already. The record is
+ * written only if the slug still has none, so of two callers creating the same share one gets a
+ * conflict instead of silently replacing the other's.
  */
 export async function createShare(
   storage: StorageProvider,
@@ -293,18 +278,12 @@ export async function createShare(
   if (!isValidSlug(slug)) return invalidSlugRejection();
 
   const existing = await storage.getMeta(slug);
-  if (existing) {
-    return { error: `Share "${slug}" already exists`, status: 409 };
-  }
+  if (existing) return alreadyExists(slug);
 
   const validated = await validateShareInput(slug, body, storage);
   if (isRejection(validated)) return validated;
 
   const passwordHash = validated.password ? await hashPassword(validated.password) : null;
-
-  if (validated.kind === 'uploaded' && validated.html) {
-    await storage.putAsset(slug, PAGE_ASSET_NAME, validated.html, 'text/html; charset=utf-8');
-  }
 
   const meta: ShareMeta = {
     slug,
@@ -318,7 +297,22 @@ export async function createShare(
     passwordHash,
     ...(validated.database ? { database: true } : {}),
   };
-  await storage.saveMeta(slug, meta);
+  try {
+    await storage.saveMeta(slug, meta, { ifAbsent: true });
+  } catch (err) {
+    if (err instanceof MetaConflictError) return alreadyExists(slug);
+    throw err;
+  }
+  // The record claims the slug, so the page goes after it: written before, it could land on the page
+  // of whoever claimed the slug first. A claim without its page is taken back.
+  if (validated.kind === 'uploaded' && validated.html) {
+    try {
+      await storage.putAsset(slug, PAGE_ASSET_NAME, validated.html, 'text/html; charset=utf-8');
+    } catch (err) {
+      await storage.deleteShare(slug).catch(() => undefined);
+      throw err;
+    }
+  }
   if (meta.database) await ensurePageDb(storage, slug);
   return { meta, created: true };
 }
@@ -423,24 +417,14 @@ function noSuchFile(slug: string, name: string): ShareInputRejection {
 export async function appendAssets(
   storage: StorageProvider,
   slug: string,
-  additions: AssetAddition[]
+  additions: DeclaredFile[]
 ): Promise<ShareWriteResult | ShareInputRejection> {
   if (additions.length === 0) {
     return { error: 'At least one asset is required', status: 400 };
   }
   for (const f of additions) {
-    if (!f.name || typeof f.name !== 'string' || !f.contentType || typeof f.contentType !== 'string') {
-      return { error: 'Each asset must specify "name" and "contentType"', status: 400 };
-    }
-    if (isReservedAssetName(f.name)) {
-      return {
-        error: `Asset name "${f.name}" contains a reserved prefix ("__"). File segments starting with "__" are reserved.`,
-        status: 400,
-      };
-    }
-    if (!isValidAssetName(f.name)) {
-      return { error: `Asset name "${f.name}" is not a valid file name`, status: 400 };
-    }
+    const refused = rejectFile(f);
+    if (refused) return refused;
     const digest = readSha256(f.sha256);
     if (typeof digest === 'object') return digest;
   }
@@ -494,6 +478,8 @@ export async function replaceAssetContent(
   contentType: string,
   options: ContentWriteOptions = {}
 ): Promise<ShareWriteResult | ShareInputRejection> {
+  const refused = rejectContentType(contentType);
+  if (refused) return refused;
   const before = await storage.getMeta(slug);
   if (!before) return { error: 'Not Found', status: 404 };
   if (before.kind !== 'generated') return notAFolder(slug);
@@ -539,6 +525,8 @@ export async function syncAssetFromStorage(
 ): Promise<SyncAssetResult | ShareInputRejection> {
   const declared = readSha256(options.sha256);
   if (typeof declared === 'object') return declared;
+  const refused = options.contentType === undefined ? null : rejectContentType(options.contentType);
+  if (refused) return refused;
   const head = await storage.headAsset(slug, name);
   let changed = false;
   const result = await mutateShare(storage, slug, async (meta) => {
