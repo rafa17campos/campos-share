@@ -451,10 +451,26 @@ test('a refused upload leaves alone the bytes that are not its own, or are publi
 
 test('an upload that cannot be recorded takes its bytes with it', async () => {
   const storage = fresh();
+  storage.saveMeta = async () => {
+    throw new MetaConflictError('nueva');
+  };
+  const client = await connect(STATIC_TOKEN);
+  const result = await client.callTool({ name: 'upload_file', arguments: { filename: 'a.txt', content: 'x', encoding: 'text', prefix: 'nueva' } });
+  await client.close();
+  assert.equal(result.isError, true);
+  assert.equal(await storage.getAsset('nueva', 'a.txt'), null);
+});
+
+test('an upload with an unusable content type stores nothing', async () => {
+  const storage = fresh();
+  const { putAsset } = storage;
+  storage.putAsset = (...args) => ((storage.putAsset.calls += 1), putAsset.apply(storage, args));
+  storage.putAsset.calls = 0;
   const client = await connect(STATIC_TOKEN);
   const result = await client.callTool({ name: 'upload_file', arguments: { filename: 'a.txt', content: 'x', encoding: 'text', prefix: 'nueva', content_type: 'image/png, text/html' } });
   await client.close();
   assert.equal(result.isError, true);
+  assert.equal(storage.putAsset.calls, 0, 'nothing is stored that would have to be deleted');
   assert.equal(await storage.getAsset('nueva', 'a.txt'), null);
 });
 

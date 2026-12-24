@@ -12,7 +12,7 @@
 import crypto from 'node:crypto';
 import type { AuthInfo, CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { ASSET_NAME_RULE } from '../shareInput.ts';
+import { ASSET_NAME_RULE, rejectContentType } from '../shareInput.ts';
 import { AssetConflictError, type ShareMeta, type StorageProvider } from '../storage.ts';
 import {
   appendAssets,
@@ -356,6 +356,9 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         args.content_type?.trim() ||
         mimeFromFilename(args.filename) ||
         (args.encoding === 'text' ? 'text/plain; charset=utf-8' : 'application/octet-stream');
+
+      const refused = rejectContentType(contentType);
+      if (refused) return failRejection(refused);
 
       const slug = await chooseSlug(storage, args.prefix, args.filename);
       if (typeof slug !== 'string') return slug;

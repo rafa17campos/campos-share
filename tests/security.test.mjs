@@ -402,7 +402,22 @@ test('a publication never ends up serving the page of an older one, nor none', a
   // The page of a share deleted meanwhile arrives late, after the second one claimed the name.
   let storage = around('segunda', (_, put) => put('pagina', '__page.html', '<p>privada</p>', 'text/html'));
   assert.equal((await createShare(storage, 'pagina', page('segunda'))).status, 409);
-  assert.deepEqual(await stateOf(storage), [undefined, null], 'the older page is not left published');
+  assert.equal(await storage.getMeta('pagina'), null, 'the older page is not left published');
+
+  // A replacement writes its page first, and its record at the very moment the claim is taken back.
+  storage = around('primera', async (s, put) => {
+    await put('pagina', '__page.html', '<p>reemplazo</p>', 'text/html');
+    const { readMeta } = s;
+    let reads = 0;
+    s.readMeta = async (slug) => {
+      const read = await readMeta.call(s, slug);
+      // The first read finds the claim standing, the second is the take-back's own.
+      if ((reads += 1) === 2) await s.saveMeta(slug, { ...read.meta, title: 'reemplazo' }, { ifMatch: read.etag });
+      return read;
+    };
+  });
+  assert.equal((await createShare(storage, 'pagina', page('primera'))).status, 409);
+  assert.deepEqual(await stateOf(storage), ['reemplazo', '<p>reemplazo</p>']);
 
   // Somebody replaces the share before its first page is written: their page stays.
   storage = around('primera', (s, put) => {
@@ -419,8 +434,11 @@ test('a publication never ends up serving the page of an older one, nor none', a
   assert.deepEqual(await stateOf(storage), ['nueva', '<p>nueva</p>']);
 });
 
-test('a record with a name that has no URL does not break the listing', async () => {
+test('a record with a name that has no URL breaks neither the listing nor its page', async () => {
   const storage = new MemoryStorage();
   await seed(storage, 'rota', [['\ud800.txt', 'x', 'text/plain']]);
   assert.equal(toShareDetail(await storage.getMeta('rota')).assets.length, 1);
+  setStorageForTesting(storage);
+  const page = await handleViewShare(new Request(`${BASE}/rota`), { params: Promise.resolve({ slug: 'rota' }) });
+  assert.equal(page.status, 200);
 });
