@@ -169,8 +169,10 @@ test('a weak, reused or malformed configuration is an error, not an open or sile
   process.env.ADMIN_SESSION_SECRET = process.env.MCP_OAUTH_SECRET;
   await assert.rejects(new Browser().send('GET', '/admin'), /must not reuse MCP_OAUTH_SECRET/);
   process.env.ADMIN_SESSION_SECRET = SECRET;
-  const weak = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 }).publicKey.export({ format: 'der', type: 'spki' });
-  for (const bad of ['{', '{}', '[{}]', '[{"id":"abcdefghijklmnop","publicKey":"AAAA"}]', JSON.stringify([{ id: owner.id, publicKey: weak.toString('base64url') }])]) {
+  // The public half of a throwaway 1024-bit RSA key, too short to be accepted.
+  const weak =
+    'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDUFK9BK5DajFVM_DkL8ggjASlAZn7WHwrMKUYe_PPA1HZa-szLqePxnGcQSJ8AO_fWqC7GI_w-T3O1Y4c_bENcKl1xyLRwKUDs_644rSWydgCo0ZKuHR7mkld3i2mLhLNKnX6wuS4nOFFNqwUvSGv_yEYrd2xnaiijvLfOn8Ul5QIDAQAB';
+  for (const bad of ['{', '{}', '[{}]', '[{"id":"abcdefghijklmnop","publicKey":"AAAA"}]', JSON.stringify([{ id: owner.id, publicKey: weak }])]) {
     process.env.ADMIN_PASSKEYS = bad;
     await assert.rejects(new Browser().send('GET', '/admin'), /ADMIN_PASSKEYS/, bad);
   }
@@ -493,7 +495,8 @@ test('the pages run only their own scripts, cannot be framed and are never cache
     assert.match(csp, /frame-ancestors 'none'/);
     assert.doesNotMatch(csp, /unsafe|script-src[^;]*'self'/);
     assert.equal(res.headers.get('cache-control'), 'no-store');
-    assert.match(await res.text(), new RegExp(`<script type="module" src="/admin/[a-z]+\\.js" nonce="${nonce.replace(/[+/]/g, '\\$&')}"`));
+    const [, scriptNonce] = (await res.text()).match(/<script type="module" src="\/admin\/[a-z]+\.js" nonce="([^"]+)"/);
+    assert.equal(scriptNonce, nonce);
   }
   assert.equal(nonces.size, 3);
 });
