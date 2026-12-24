@@ -49,6 +49,8 @@ main { max-width: 60rem; margin: 0 auto; padding: 0 1rem 5rem; display: grid; gr
 .card.wide { max-width: 34rem; }
 .card form { display: grid; gap: .5rem; }
 
+.summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+.doomed { max-height: 40vh; overflow-y: auto; margin-top: .75rem; padding: .5rem .75rem; border: 1px solid var(--line); border-radius: .5rem; display: grid; gap: .25rem; overflow-wrap: anywhere; }
 .outdated { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 .tools { display: flex; gap: .5rem; }
 .tools input { flex: 1; min-width: 0; }

@@ -35,6 +35,7 @@ const sort = el(
   el('option', { value: 'title' }, t.sortTitle)
 );
 const total = el('p', { class: 'muted' });
+const cleanUp = el('button', { type: 'button', class: 'danger', hidden: true, onclick: () => openWith('expired', removeExpired) });
 const list = el('ul', { class: 'shares' });
 const outdated = el(
   'p',
@@ -52,7 +53,7 @@ document.body.append(
     el('button', { type: 'button', class: 'primary', onclick: () => shareDialog() }, t.newShare),
     el('button', { type: 'button', onclick: logout }, t.logout)
   ),
-  el('main', {}, el('div', { class: 'tools' }, search, sort), outdated, total, list),
+  el('main', {}, el('div', { class: 'tools' }, search, sort), outdated, el('div', { class: 'summary' }, total, cleanUp), list),
   notice
 );
 
@@ -89,11 +90,13 @@ async function load() {
 }
 
 /** Opens a dialog about a share as it is now, not as it was when the list was loaded. */
-async function withFresh(share, openDialog) {
+const withFresh = (share, openDialog) => openWith(pathOf('shares', share.slug), openDialog);
+
+async function openWith(path, openDialog) {
   if (opening) return;
   opening = true;
   try {
-    openDialog(await api('GET', pathOf('shares', share.slug)));
+    openDialog(await api('GET', path));
   } catch (err) {
     say(wordingOf(err), true);
     await load();
@@ -143,6 +146,9 @@ function render() {
   const words = slugify(search.value).split('-').filter(Boolean);
   const found = shares.filter((s) => matches(s, words)).sort(ORDER[sort.value]);
   total.textContent = t.total(found.length, size(found.reduce((sum, s) => sum + s.sizeBytes, 0)));
+  const expired = shares.filter((s) => s.isExpired).length;
+  cleanUp.textContent = t.deleteExpired(expired);
+  cleanUp.hidden = expired === 0;
   list.replaceChildren(
     ...(found.length ? found.map(row) : [el('li', { class: 'muted' }, shares.length ? t.noMatch : t.empty)])
   );
@@ -280,7 +286,7 @@ function dialog({ title, content, submit, danger = false, work }) {
         },
       },
       heading,
-      danger ? el('p', { id: 'dialog-text' }, content) : content,
+      danger ? el('div', { id: 'dialog-text' }, content) : content,
       problem,
       progress,
       el('div', { class: 'actions' })
@@ -515,6 +521,25 @@ function removeShare(share) {
 
 const deleteShare = (share) => confirmed(share, `delete-share:${share.slug}`, 'DELETE', pathOf('shares', share.slug));
 
+/** `expired` is what the server says has expired: whatever the search box is hiding, too. */
+function removeExpired(expired) {
+  const { shares: gone } = expired;
+  if (gone.length === 0) throw new Problem(t.noneExpired);
+  dialog({
+    title: t.deleteExpired(gone.length),
+    submit: t.delete,
+    danger: true,
+    content: [
+      el('p', {}, t.confirmDeleteExpired(gone.length)),
+      el('ul', { class: 'doomed', tabindex: 0 }, gone.map((s) => el('li', {}, s.title, ' ', el('span', { class: 'muted' }, `/${s.slug}`)))),
+    ],
+    work: async () => {
+      await confirmed(expired, 'delete-expired', 'DELETE', 'expired');
+      return t.deleted;
+    },
+  });
+}
+
 function removeFile(share, asset) {
   // The last file takes the folder with it, and the passkey has to sign what really happens.
   const isLast = share.assets.length === 1;
@@ -533,9 +558,9 @@ function removeFile(share, asset) {
 
 /* --------------------------------------------------------------------------------- Actions --- */
 
-/** Sends a request the server only accepts with a passkey signature for this action on `share` as it was read. */
-async function confirmed(share, action, method, path, body) {
-  const { confirmation } = await usePasskey(action, share.state);
+/** Sends a request the server only accepts with a passkey signature for this action on `read` as it was read. */
+async function confirmed(read, action, method, path, body) {
+  const { confirmation } = await usePasskey(action, read.state);
   return api(method, path, body, { 'X-Admin-Confirmation': confirmation });
 }
 
