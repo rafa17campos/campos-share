@@ -54,8 +54,9 @@ export const decode = (text) =>
 
 /**
  * Signs with a passkey and returns what the server grants: a session when `action` is absent, a
- * confirmation of that one action otherwise, on the share in the `state` it was read with. The fields are read one by one because password
- * managers that stand in for the browser do not all implement `toJSON()`.
+ * confirmation of that one action otherwise, on the share (or the set of them) in the `state` it was
+ * read with. The fields are read one by one because password managers that stand in for the browser
+ * do not all implement `toJSON()`.
  */
 export async function usePasskey(action, state) {
   const { challenge, rpId, allow } = await api('POST', 'passkey/options', action ? { action, state } : {});

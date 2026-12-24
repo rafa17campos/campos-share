@@ -35,7 +35,7 @@ const sort = el(
   el('option', { value: 'title' }, t.sortTitle)
 );
 const total = el('p', { class: 'muted' });
-const cleanUp = el('button', { type: 'button', class: 'danger', hidden: true, onclick: () => openWith('expired', removeExpired) });
+const cleanUp = el('button', { type: 'button', class: 'danger', hidden: true, 'data-key': 'delete-expired', onclick: () => openWith('expired', removeExpired) });
 const list = el('ul', { class: 'shares' });
 const outdated = el(
   'p',
@@ -130,7 +130,7 @@ function matches(share, words) {
 
 /** Rendering replaces the buttons, so the focus goes back to the one with the same key. */
 function focusOn(key) {
-  const target = key && [...list.querySelectorAll('[data-key]')].find((b) => b.dataset.key === key);
+  const target = key && [...document.querySelectorAll('[data-key]:not([hidden])')].find((b) => b.dataset.key === key);
   if (target) target.focus();
   return Boolean(target);
 }
@@ -231,8 +231,8 @@ async function copy(url) {
 
 /**
  * A modal with a form, one at a time. `work` gets a function that shows progress and returns what to
- * say when it is done; the dialog stays open, with the reason, when it throws. A failure often means
- * the list is behind, so closing after one refreshes it.
+ * say when it is done, as a Problem when only part of it could be; the dialog stays open, with the
+ * reason, when it throws. A failure often means the list is behind, so closing after one refreshes it.
  */
 function dialog({ title, content, submit, danger = false, work }) {
   if (document.querySelector('dialog')) return;
@@ -267,7 +267,8 @@ function dialog({ title, content, submit, danger = false, work }) {
           try {
             const outcome = await work((text) => (progress.textContent = text));
             box.close();
-            say(outcome);
+            if (outcome instanceof Problem) say(wordingOf(outcome), true);
+            else say(outcome);
             load();
           } catch (err) {
             failed = true;
@@ -534,8 +535,8 @@ function removeExpired(expired) {
       el('ul', { class: 'doomed', tabindex: 0 }, gone.map((s) => el('li', {}, s.title, ' ', el('span', { class: 'muted' }, `/${s.slug}`)))),
     ],
     work: async () => {
-      await confirmed(expired, 'delete-expired', 'DELETE', 'expired');
-      return t.deleted;
+      const { deleted, left } = await confirmed(expired, 'delete-expired', 'DELETE', 'expired');
+      return left ? new Problem(t.deletedExcept(deleted, left)) : t.deleted;
     },
   });
 }
