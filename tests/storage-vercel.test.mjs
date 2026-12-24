@@ -247,3 +247,14 @@ test('a file is deleted only while it is the one that was stored', async () => {
   await storage.deleteAssetAt('docs', 'a.txt', (await storage.headAsset('docs', 'a.txt')).etag);
   assert.ok(!fake.blobs.has('docs/a.txt'));
 });
+
+test('an upload URL allows the bare type, which is what the store compares', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const { pathname, operations, validUntil } = JSON.parse(init.body);
+    const claims = { storeId: STORE, ownerId: 'o', pathname, operations, validUntil, iat: Date.now() };
+    return Response.json({ delegationToken: `${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`, clientSigningToken: 'k' });
+  });
+  const files = [{ name: 'a.txt', contentType: 'text/plain; charset=utf-8', sizeBytes: 1 }];
+  const { tokens } = await new VercelBlobStorage(TOKEN).createUploadTokens('docs', files);
+  assert.equal(new URL(tokens[0].uploadUrl).searchParams.get('vercel-blob-allowed-content-types'), 'text/plain');
+});
