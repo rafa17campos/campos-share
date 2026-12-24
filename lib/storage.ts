@@ -156,8 +156,9 @@ export interface ContentForUpdate {
 }
 
 /** Saves of a record carry a fresh `rev`, so its bytes, and with them its ETag, never repeat. */
-function serializeMeta(meta: ShareMeta): string {
-  return JSON.stringify({ ...meta, rev: randomUUID() }, null, 2);
+function serializeMeta(meta: ShareMeta): { rev: string; body: string } {
+  const rev = randomUUID();
+  return { rev, body: JSON.stringify({ ...meta, rev }, null, 2) };
 }
 
 /**
@@ -191,7 +192,8 @@ export interface SaveMetaOptions {
 export interface StorageProvider {
   getMeta(slug: string): Promise<ShareMeta | null>;
   readMeta(slug: string): Promise<MetaRead | null>;
-  saveMeta(slug: string, meta: ShareMeta, options?: SaveMetaOptions): Promise<void>;
+  /** Returns the `rev` this save gave the record, by which its author can recognise it later. */
+  saveMeta(slug: string, meta: ShareMeta, options?: SaveMetaOptions): Promise<string>;
   putAsset(
     slug: string,
     filename: string,
@@ -287,9 +289,9 @@ export class VercelBlobStorage implements StorageProvider {
     return this.readForUpdate(`${slug}/${filename}`);
   }
 
-  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<void> {
+  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<string> {
     const metaPath = `${slug}/__meta.json`;
-    const body = serializeMeta(meta);
+    const { rev, body } = serializeMeta(meta);
     try {
       await put(metaPath, body, {
         access: BLOB_ACCESS,
@@ -300,6 +302,7 @@ export class VercelBlobStorage implements StorageProvider {
         token: this.token,
         ...(options.ifMatch ? { ifMatch: options.ifMatch } : {}),
       });
+      return rev;
     } catch (err: unknown) {
       if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') {
         throw new MetaConflictError(slug);
@@ -309,7 +312,7 @@ export class VercelBlobStorage implements StorageProvider {
       if (options.ifAbsent) {
         const now = await this.fetchBytes(metaPath).catch(() => null);
         if (now) {
-          if (new TextDecoder().decode(now) === body) return;
+          if (new TextDecoder().decode(now) === body) return rev;
           throw new MetaConflictError(slug);
         }
       }
@@ -574,18 +577,19 @@ export class MemoryStorage implements StorageProvider {
     return { meta: JSON.parse(text) as ShareMeta, etag: memoryEtag(entry.data) };
   }
 
-  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<void> {
+  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<string> {
     if (options.ifMatch) {
       const current = this.blobs.get(`${slug}/__meta.json`);
       if (!current || memoryEtag(current.data) !== options.ifMatch) throw new MetaConflictError(slug);
     }
     if (options.ifAbsent && this.blobs.has(`${slug}/__meta.json`)) throw new MetaConflictError(slug);
-    const data = new TextEncoder().encode(serializeMeta(meta));
+    const { rev, body } = serializeMeta(meta);
     this.blobs.set(`${slug}/__meta.json`, {
-      data,
+      data: new TextEncoder().encode(body),
       contentType: 'application/json; charset=utf-8',
       uploadedAt: new Date(),
     });
+    return rev;
   }
 
   async putAsset(

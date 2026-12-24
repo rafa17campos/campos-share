@@ -25,7 +25,7 @@ async function resolve(request: Request, { params }: Params) {
   }
   const { slug, name } = await params;
   const assetName = (name ?? []).join('/');
-  if (!SLUG_REGEX.test(slug) || !isValidAssetName(assetName)) {
+  if (!SLUG_REGEX.test(slug)) {
     return json({ error: 'Not Found' }, 404);
   }
   return { slug, assetName };
@@ -38,6 +38,7 @@ async function resolve(request: Request, { params }: Params) {
 export async function PUT(request: Request, ctx: Params) {
   const resolved = await resolve(request, ctx);
   if (resolved instanceof Response) return resolved;
+  if (!isValidAssetName(resolved.assetName)) return json({ error: 'Not Found' }, 404);
 
   let body: { contentType?: unknown; originalName?: unknown; sha256?: unknown } = {};
   const raw = await request.text();
@@ -67,7 +68,10 @@ export async function PUT(request: Request, ctx: Params) {
   return json(toShareDetail(result.meta), 200);
 }
 
-/** Removes one file. Removing the last one removes the share, and the response says so. */
+/**
+ * Removes one file, whatever its name: one recorded before a naming rule existed can still be
+ * removed. Removing the last one removes the share, and the response says so.
+ */
 export async function DELETE(request: Request, ctx: Params) {
   const resolved = await resolve(request, ctx);
   if (resolved instanceof Response) return resolved;

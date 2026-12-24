@@ -106,12 +106,18 @@ export function rejectionResponse(rejection: ShareInputRejection): Response {
   });
 }
 
+/** What `isValidAssetName` asks for, as an error message says it. */
+export const ASSET_NAME_RULE =
+  'at most 255 characters, no leading or trailing slash or space, no "..", none of \\ % ? #, and no segment that is empty, "." or starts with "__"';
+
 /** Whether an asset name can be stored and served: no traversal, no absolute path, no reserved segment. */
 export function isValidAssetName(name: unknown): name is string {
   if (typeof name !== 'string' || name.length === 0 || name.length > 255) return false;
   // The store's SDK puts the name in a URL as it is, where `%2E%2E` climbs into another share and
   // `?` and `#` cut the name short.
   if (/[\\%?#\x00-\x1f]/.test(name)) return false;
+  // Half a surrogate pair has no URL at all, and a URL loses the spaces around it.
+  if (!name.isWellFormed() || name.trim() !== name) return false;
   if (name.split('/').some((segment) => segment === '' || segment === '.' || segment.includes('..'))) return false;
   return !isReservedAssetName(name);
 }
@@ -132,7 +138,7 @@ export function rejectFile(file: unknown): ShareInputRejection | null {
     };
   }
   if (!isValidAssetName(name)) {
-    return { error: `Asset name "${name}" is not a valid file name; it cannot contain ".." or any of \\ % ? #`, status: 400 };
+    return { error: `Asset name "${name}" is not a valid file name; ${ASSET_NAME_RULE}`, status: 400 };
   }
   if (originalName !== undefined && originalName !== null && typeof originalName !== 'string') {
     return { error: `File "${name}" has an "originalName" that is not a string`, status: 400 };

@@ -297,20 +297,29 @@ export async function createShare(
     passwordHash,
     ...(validated.database ? { database: true } : {}),
   };
+  // A page may be there without a record, left by a publication that did not finish.
+  const leftover = validated.kind === 'uploaded' ? await storage.headAsset(slug, PAGE_ASSET_NAME) : null;
+  let rev: string;
   try {
-    await storage.saveMeta(slug, meta, { ifAbsent: true });
+    rev = await storage.saveMeta(slug, meta, { ifAbsent: true });
   } catch (err) {
     if (err instanceof MetaConflictError) return alreadyExists(slug);
     throw err;
   }
   // The record claims the slug, so the page goes after it: written before, it could land on the page
-  // of whoever claimed the slug first. A claim without its page is taken back.
+  // of whoever claimed the slug first. A page that appeared since the claim is newer than this one (the
+  // share was replaced, or deleted and published again), so it stays.
   if (validated.kind === 'uploaded' && validated.html) {
     try {
-      await storage.putAsset(slug, PAGE_ASSET_NAME, validated.html, 'text/html; charset=utf-8');
+      const condition = leftover?.exists ? { ifMatch: leftover.etag } : { ifAbsent: true };
+      await storage.putAsset(slug, PAGE_ASSET_NAME, validated.html, 'text/html; charset=utf-8', condition);
     } catch (err) {
-      await storage.deleteShare(slug).catch(() => undefined);
-      throw err;
+      if (!(err instanceof AssetConflictError)) {
+        // A claim without its page is taken back, while it is still this one.
+        const now = await storage.getMeta(slug).catch(() => null);
+        if (now?.rev === rev) await storage.deleteShare(slug).catch(() => undefined);
+        throw err;
+      }
     }
   }
   if (meta.database) await ensurePageDb(storage, slug);
