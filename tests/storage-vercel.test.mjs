@@ -15,6 +15,8 @@ import { PAGE_DB_ASSET_NAME, listDocuments, writeDocument, deleteDocument } from
 
 const STORE = 'store123';
 const TOKEN = `vercel_blob_rw_${STORE}_secret`;
+/** What the fake Blob should get wrong next. */
+const faults = { loseNextPutAnswer: false };
 
 /**
  * Enough of Vercel Blob to run VercelBlobStorage against: the API (head, put with ifMatch and
@@ -26,7 +28,6 @@ const TOKEN = `vercel_blob_rw_${STORE}_secret`;
  */
 async function fakeBlob() {
   const blobs = new Map();
-  const faults = { loseNextPutAnswer: false };
   const counts = { head: 0, get: 0, put: 0, conflicts: 0 };
   const etagOf = (data) => `"${createHash('md5').update(data).digest('hex')}"`;
   const json = (res, status, body) => {
@@ -116,7 +117,7 @@ async function fakeBlob() {
     await dispatcher.close();
     await new Promise((resolve) => server.close(resolve));
   };
-  return { dispatcher, blobs, counts, faults, close };
+  return { dispatcher, blobs, counts, close };
 }
 
 let previous;
@@ -200,7 +201,7 @@ test('assets are downloaded uncompressed, so their size and ETag are the blob\'s
 });
 
 test('a create-only save refuses a slug that has a record, and recognises its own after a retry', async () => {
-  const fake = await useFakeBlob();
+  await useFakeBlob();
   const storage = new VercelBlobStorage(TOKEN);
   const meta = { slug: 'uno', title: 'primero', lang: 'es', createdAt: '2026-12-24T00:00:00.000Z', kind: 'uploaded', assets: [] };
   await storage.saveMeta('uno', meta, { ifAbsent: true });
@@ -208,7 +209,7 @@ test('a create-only save refuses a slug that has a record, and recognises its ow
   assert.equal((await storage.getMeta('uno')).title, 'primero');
 
   // The SDK retries: the first attempt was stored, its answer got lost, the second one says "exists".
-  fake.faults.loseNextPutAnswer = true;
+  faults.loseNextPutAnswer = true;
   await storage.saveMeta('dos', { ...meta, slug: 'dos' }, { ifAbsent: true });
   assert.equal((await storage.getMeta('dos')).title, 'primero');
 });
