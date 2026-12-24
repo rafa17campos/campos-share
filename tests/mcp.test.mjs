@@ -13,7 +13,7 @@ delete process.env.MCP_STATIC_TOKEN_SCOPES;
 delete process.env.MCP_ALLOWED_ORIGINS;
 
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { MemoryStorage, setStorageForTesting } from '../lib/storage.ts';
+import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
 import { closeMcpHandlerForTesting, serveMcp } from '../lib/mcp/server.ts';
 import { GET as handleViewShare } from '../app/[slug]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
@@ -418,6 +418,35 @@ test('of two uploads of the same new file, one is refused and touches nothing', 
     const asset = (await storage.getMeta(prefix)).assets.find((a) => a.name === 'a.txt');
     assert.equal(asset.sha256, createHash('sha256').update(contents[won]).digest('hex'));
   }
+});
+
+test('a refused upload leaves alone the bytes that are not its own, or are published after all', async () => {
+  const upload = async () => {
+    const client = await connect(STATIC_TOKEN);
+    const result = await client.callTool({ name: 'upload_file', arguments: { filename: 'a.txt', content: 'uno', encoding: 'text', prefix: 'nueva' } });
+    await client.close();
+    assert.equal(result.isError, true);
+  };
+  const text = async (storage) => new Response((await storage.getAsset('nueva', 'a.txt')).stream).text();
+
+  // Somebody else stored the same name before the refusal; they have not recorded it yet.
+  let storage = fresh();
+  storage.saveMeta = async () => {
+    await storage.putAsset('nueva', 'a.txt', 'de otro', 'text/plain');
+    throw new MetaConflictError('nueva');
+  };
+  await upload();
+  assert.equal(await text(storage), 'de otro');
+
+  // The record was saved, and only its answer said otherwise.
+  storage = fresh();
+  const { saveMeta } = storage;
+  storage.saveMeta = async (...args) => {
+    await saveMeta.apply(storage, args);
+    throw new MetaConflictError('nueva');
+  };
+  await upload();
+  assert.equal(await text(storage), 'uno');
 });
 
 test('an upload that cannot be recorded takes its bytes with it', async () => {

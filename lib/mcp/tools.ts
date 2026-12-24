@@ -372,12 +372,13 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         }
       }
 
+      let etag: string;
       try {
-        await storage.putAsset(slug, args.filename, bytes, contentType, { ifAbsent: true });
+        ({ etag } = await storage.putAsset(slug, args.filename, bytes, contentType, { ifAbsent: true }));
       } catch (err) {
         if (!(err instanceof AssetConflictError)) throw err;
         return fail(
-          `"${slug}/${args.filename}" already exists: another upload stored it a moment ago, or an earlier one never finished. Nothing was overwritten. Check it with get_file_info, or choose another file name.`
+          `"${slug}/${args.filename}" already exists: another upload stored it a moment ago, or an earlier one never finished. Nothing was overwritten. Check it with get_file_info; if it is not published, complete_upload publishes what is stored there. Or choose another file name.`
         );
       }
 
@@ -391,9 +392,9 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             assets: [asset],
           });
       if (isRejection(result)) {
-        // The bytes are this call's own, so they go, unless a record already names them.
+        // The bytes go, unless a record already names them or somebody else has replaced them.
         const named = (await storage.getMeta(slug))?.assets.some((a) => a.name === args.filename);
-        if (!named) await storage.deleteBlobs([`${slug}/${args.filename}`]).catch(() => undefined);
+        if (!named) await storage.deleteAssetAt(slug, args.filename, etag).catch(() => undefined);
         return failRejection(result);
       }
 

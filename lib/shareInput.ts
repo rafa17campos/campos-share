@@ -108,7 +108,7 @@ export function rejectionResponse(rejection: ShareInputRejection): Response {
 
 /** What `isValidAssetName` asks for, as an error message says it. */
 export const ASSET_NAME_RULE =
-  'at most 255 characters, no leading or trailing slash or space, no "..", none of \\ % ? #, and no segment that is empty, "." or starts with "__"';
+  'at most 255 characters, no leading or trailing slash, no trailing space, no "..", none of \\ % ? #, and no segment that is empty, "." or starts with "__"';
 
 /** Whether an asset name can be stored and served: no traversal, no absolute path, no reserved segment. */
 export function isValidAssetName(name: unknown): name is string {
@@ -116,8 +116,8 @@ export function isValidAssetName(name: unknown): name is string {
   // The store's SDK puts the name in a URL as it is, where `%2E%2E` climbs into another share and
   // `?` and `#` cut the name short.
   if (/[\\%?#\x00-\x1f]/.test(name)) return false;
-  // Half a surrogate pair has no URL at all, and a URL loses the spaces around it.
-  if (!name.isWellFormed() || name.trim() !== name) return false;
+  // Half a surrogate pair has no URL at all, and a URL loses the space it ends in.
+  if (!name.isWellFormed() || name.endsWith(' ')) return false;
   if (name.split('/').some((segment) => segment === '' || segment === '.' || segment.includes('..'))) return false;
   return !isReservedAssetName(name);
 }

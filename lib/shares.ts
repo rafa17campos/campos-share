@@ -12,6 +12,8 @@
 import {
   AssetConflictError,
   MetaConflictError,
+  type AssetHead,
+  type PutAssetOptions,
   type ShareAsset,
   type ShareMeta,
   type StorageProvider,
@@ -72,7 +74,7 @@ export function shareUrl(slug: string): string {
 }
 
 export function assetUrl(slug: string, name: string): string {
-  return `${getBaseUrl()}/${encodeURIComponent(slug)}/${encodeURIComponent(name)}`;
+  return `${getBaseUrl()}/${encodeURIComponent(slug)}/${encodeURIComponent(name.toWellFormed())}`;
 }
 
 export type AssetView = ShareAsset & { url: string };
@@ -266,6 +268,39 @@ function alreadyExists(slug: string): ShareInputRejection {
 }
 
 /**
+ * Writes the page of a share just claimed with `rev`, never over a page that appeared since. False
+ * when the claim still stands and the page there is not its own: a slower publication of a share
+ * deleted meanwhile, or a replacement that has not reached the record yet.
+ */
+async function storeFirstPage(
+  storage: StorageProvider,
+  slug: string,
+  html: string,
+  rev: string,
+  leftover: AssetHead | null
+): Promise<boolean> {
+  let condition: PutAssetOptions = leftover?.exists ? { ifMatch: leftover.etag } : { ifAbsent: true };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await storage.putAsset(slug, PAGE_ASSET_NAME, html, 'text/html; charset=utf-8', condition);
+      return true;
+    } catch (err) {
+      if (!(err instanceof AssetConflictError)) throw err;
+      const there = await storage.readAssetForUpdate(slug, PAGE_ASSET_NAME);
+      if (there) {
+        // Ours after all when the store's answer got lost and the write was tried again.
+        if (Buffer.from(html).equals(there.data)) return true;
+        // Replaced, or deleted and published again: this publication happened, and is over.
+        return (await storage.getMeta(slug))?.rev !== rev;
+      }
+      // Deleted since: the way is free.
+      if (attempt === 3) throw err;
+      condition = { ifAbsent: true };
+    }
+  }
+}
+
+/**
  * Creates a share from validated input. Every file it names has to exist already. The record is
  * written only if the slug still has none, so of two callers creating the same share one gets a
  * conflict instead of silently replacing the other's.
@@ -307,19 +342,23 @@ export async function createShare(
     throw err;
   }
   // The record claims the slug, so the page goes after it: written before, it could land on the page
-  // of whoever claimed the slug first. A page that appeared since the claim is newer than this one (the
-  // share was replaced, or deleted and published again), so it stays.
+  // of whoever claimed the slug first. A claim without its own page is taken back, while it is still
+  // this one: left in place it would serve somebody else's page, or none.
   if (validated.kind === 'uploaded' && validated.html) {
+    const takeBack = async () => {
+      const now = await storage.getMeta(slug).catch(() => null);
+      if (now?.rev === rev) await storage.deleteShare(slug).catch(() => undefined);
+    };
+    let stored: boolean;
     try {
-      const condition = leftover?.exists ? { ifMatch: leftover.etag } : { ifAbsent: true };
-      await storage.putAsset(slug, PAGE_ASSET_NAME, validated.html, 'text/html; charset=utf-8', condition);
+      stored = await storeFirstPage(storage, slug, validated.html, rev, leftover);
     } catch (err) {
-      if (!(err instanceof AssetConflictError)) {
-        // A claim without its page is taken back, while it is still this one.
-        const now = await storage.getMeta(slug).catch(() => null);
-        if (now?.rev === rev) await storage.deleteShare(slug).catch(() => undefined);
-        throw err;
-      }
+      await takeBack();
+      throw err;
+    }
+    if (!stored) {
+      await takeBack();
+      return { error: `Somebody else wrote to "${slug}" while it was being published; it was not published. Try again`, status: 409 };
     }
   }
   if (meta.database) await ensurePageDb(storage, slug);
