@@ -15,7 +15,7 @@ import {
   verifyUnlockCookieValue,
   unlockBinding,
 } from '../lib/auth.ts';
-import { getBaseUrl } from '../lib/config.ts';
+import { getBaseUrl, getMaxFileMb } from '../lib/config.ts';
 import { hasExpired, validateShareInput } from '../lib/shareInput.ts';
 
 test('escapeHtml properly escapes special characters and preserves Spanish accents', () => {
@@ -229,6 +229,23 @@ test('Configured SHARE_BASE_URL returns normalized base URL', () => {
     assert.equal(getBaseUrl(), 'https://share.custom.domain');
   } finally {
     process.env.SHARE_BASE_URL = originalBaseUrl;
+  }
+});
+
+test('SHARE_MAX_FILE_MB sets the file limit, has a default, and fails when malformed', () => {
+  const original = process.env.SHARE_MAX_FILE_MB;
+  try {
+    delete process.env.SHARE_MAX_FILE_MB;
+    assert.ok(getMaxFileMb() > 0);
+    process.env.SHARE_MAX_FILE_MB = '250';
+    assert.equal(getMaxFileMb(), 250);
+    for (const bad of ['0', '-5', '1.5', '250MB', 'lots']) {
+      process.env.SHARE_MAX_FILE_MB = bad;
+      assert.throws(() => getMaxFileMb(), /SHARE_MAX_FILE_MB/, bad);
+    }
+  } finally {
+    if (original === undefined) delete process.env.SHARE_MAX_FILE_MB;
+    else process.env.SHARE_MAX_FILE_MB = original;
   }
 });
 

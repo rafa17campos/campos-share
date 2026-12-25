@@ -9,6 +9,7 @@
  */
 
 import crypto from 'node:crypto';
+import { getMaxFileMb } from '../config.ts';
 import { escapeHtml } from '../renderer.ts';
 import { UPLOAD_ENDPOINT } from '../storage.ts';
 import { getAdminSite, type AdminPasskey } from './config.ts';
@@ -42,7 +43,7 @@ export function adminPageResponse(page: AdminPage, passkeys: AdminPasskey[]): Re
 <link rel="stylesheet" href="/admin/admin.css" nonce="${nonce}">
 <script type="module" src="/admin/${script}" nonce="${nonce}"></script>
 </head>
-<body data-host="${escapeHtml(rpId)}" data-passkeys="${escapeHtml(configured)}">
+<body data-host="${escapeHtml(rpId)}" data-max-file-mb="${getMaxFileMb()}" data-passkeys="${escapeHtml(configured)}">
 <noscript>JavaScript is required.</noscript>
 </body>
 </html>`;

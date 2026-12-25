@@ -2,7 +2,6 @@
 
 import { Problem, api, copyText, el, usePasskey, wordingOf } from './common.js';
 import {
-  MAX_FILE_BYTES,
   MAX_PAGE_BYTES,
   SLUG,
   decodeHtml,
@@ -70,6 +69,9 @@ async function logout() {
   location.reload();
 }
 
+// Safari does not focus a button when it is clicked, and closing a dialog goes back to what was focused.
+document.addEventListener('click', (e) => e.target.closest('button')?.focus({ preventScroll: true }), true);
+
 let opening = false;
 let loads = 0;
 /** Never throws: a list that could not be refreshed says so until it is. */
@@ -131,7 +133,7 @@ function matches(share, words) {
 /** Rendering replaces the buttons, so the focus goes back to the one with the same key. */
 function focusOn(key) {
   const target = key && [...document.querySelectorAll('[data-key]:not([hidden])')].find((b) => b.dataset.key === key);
-  if (target) target.focus();
+  if (target) target.focus({ preventScroll: true });
   return Boolean(target);
 }
 
@@ -143,6 +145,7 @@ function action(name, label, about, key, onclick, props = {}) {
 function render() {
   if (!shares) return;
   const focused = document.activeElement?.dataset.key;
+  const position = [...list.children].indexOf(document.activeElement?.closest('.share'));
   const words = slugify(search.value).split('-').filter(Boolean);
   const found = shares.filter((s) => matches(s, words)).sort(ORDER[sort.value]);
   total.textContent = t.total(found.length, size(found.reduce((sum, s) => sum + s.sizeBytes, 0)));
@@ -152,7 +155,11 @@ function render() {
   list.replaceChildren(
     ...(found.length ? found.map(row) : [el('li', { class: 'muted' }, shares.length ? t.noMatch : t.empty)])
   );
-  if (focused && !focusOn(focused)) search.focus();
+  if (focused && !focusOn(focused)) {
+    // Its share is gone: on to the one now in its place, so the page stays where it was.
+    const next = list.children[Math.min(position, list.children.length - 1)]?.querySelector('[data-key]');
+    (next ?? search).focus({ preventScroll: true });
+  }
 }
 
 function row(share) {
@@ -251,7 +258,7 @@ function dialog({ title, content, submit, danger = false, work }) {
       oncancel: (e) => busy && e.preventDefault(),
       onclose: () => {
         box.remove();
-        if (document.activeElement === document.body && !focusOn(opener)) search.focus();
+        if (document.activeElement === document.body && !focusOn(opener)) search.focus({ preventScroll: true });
         if (failed) load();
       },
     },
@@ -329,10 +336,11 @@ function filePicker({ multiple, accept, onpick }) {
 }
 
 function checkFiles(chosen) {
+  const maxMb = Number(document.body.dataset.maxFileMb);
   if (chosen.length === 0) throw new Problem(t.needsFile);
   for (const file of chosen) {
     if (file.size === 0) throw new Problem(t.emptyFile(file.name));
-    if (file.size > MAX_FILE_BYTES) throw new Problem(t.tooBig(file.name));
+    if (file.size > maxMb * 1024 * 1024) throw new Problem(t.tooBig(file.name, maxMb));
   }
 }
 

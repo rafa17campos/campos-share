@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 process.env.SHARE_API_TOKEN = 'secret-test-token-xyz789';
 process.env.SHARE_COOKIE_SECRET = 'cookie-secret-test-abc123';
 process.env.SHARE_BASE_URL = 'https://share.example.invalid';
+process.env.SHARE_MAX_FILE_MB = '7';
 process.env.MCP_OAUTH_SECRET = 'test-oauth-signing-secret-with-enough-length-0123456789';
 process.env.MCP_LOGIN_PASSPHRASE_HASH ??= 'scrypt$N=32768$r=8$p=1$00$00';
 process.env.MCP_STATIC_TOKEN = 'static-terminal-token-0123456789abcdefghij';
@@ -538,10 +539,10 @@ test('create_upload_url issues a signed PUT and complete_upload publishes the fi
 
   const tooBig = await client.callTool({
     name: 'create_upload_url',
-    arguments: { filename: 'video.mp4', content_type: 'video/mp4', size_bytes: 21 * 1024 * 1024 },
+    arguments: { filename: 'video.mp4', content_type: 'video/mp4', size_bytes: 8 * 1024 * 1024 },
   });
   assert.equal(tooBig.isError, true);
-  assert.match(tooBig.content[0].text, /20 MB/);
+  assert.match(tooBig.content[0].text, /7 MB/);
 
   const taken = await client.callTool({
     name: 'create_upload_url',

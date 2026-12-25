@@ -26,7 +26,7 @@ A lightweight Next.js service on Vercel backed by Vercel Blob, serving standalon
 * **Direct Client Uploads (Bypassing Function Payload Ceilings)**:
   * Vercel Functions enforce a 4.5 MB payload ceiling (`FUNCTION_PAYLOAD_TOO_LARGE`).
   * Binary assets bypass function bodies entirely: clients request a scoped upload token (`POST /api/uploads`) and upload directly to Vercel Blob. `POST /api/shares` is called only after assets land.
-  * Ceiling for all uploads is **20 MB**, enforced by token constraints.
+  * Ceiling for each file is `SHARE_MAX_FILE_MB`, enforced by token constraints.
 * **HTTP Caching that survives an update**:
   * A file can be replaced in place and keep its URL, so nothing is cached as immutable. Unprotected, unexpiring shares and files: `public, max-age=0, must-revalidate` with the store's `ETag`; a browser's `If-None-Match` goes through to Blob, which answers `304` without moving the bytes when nothing changed.
   * Password-protected shares: `private, no-cache`. Shared caches never retain protected content.
@@ -67,7 +67,7 @@ Issues a scoped Blob client upload token before files move.
     "prefix": "hotel-comparison/"
   }
   ```
-* **Errors**: `400` (invalid or reserved slug / missing files / file > 20 MB), `401` (unauthorized), `409` (the slug already holds a file with that name, or is an uploaded page; create never overwrites).
+* **Errors**: `400` (invalid or reserved slug / missing files / file above `SHARE_MAX_FILE_MB`), `401` (unauthorized), `409` (the slug already holds a file with that name, or is an uploaded page; create never overwrites).
 * **File names**: at most 255 characters; no leading or trailing slash; no trailing space; no `..`; none of `\ % ? #`; no segment that is empty, `.` or starts with `__`. A file recorded with such a name before this rule is not served, but can still be deleted.
 * An existing slug accepts new file names: that is how a file joins a share. Upload it, then `PUT /api/shares/{slug}` with the full asset list. The slugs `admin`, `api`, `mcp` and `oauth` are reserved for application routes.
 * A file declared with `"overwrite": true` may replace one the share already holds, behind the same URL. After the `PUT` to the presigned URL, `PUT /api/shares/{slug}` with the same asset list refreshes its size and `etag` in the record. Assets in API responses carry `etag` and, once replaced, `updatedAt`.
@@ -213,7 +213,7 @@ A **page** is the other kind of share (`kind: "uploaded"`): one HTML document se
 |---|---|---|---|
 | `upload_file` | Publishes inline content (`text` or `base64`, up to **3 MB** decoded) and returns the public URL. Creates the folder or adds to an existing one. Never overwrites. | `files:write` | writes |
 | `update_file` | Replaces the content of an existing file (inline, up to **3 MB** decoded) and keeps its URL. With the `version` from `read_file` it refuses to overwrite a change made since that read. | `files:write` | **destructive**, idempotent |
-| `create_upload_url` | Returns a presigned `PUT` URL (15 min, bound to content type and size) for files up to **20 MB**, plus the URL the file will have. For large files and for clients that can run `curl`. `overwrite: true` replaces an existing file in place. | `files:write` | writes |
+| `create_upload_url` | Returns a presigned `PUT` URL (15 min, bound to content type and size) for files up to `SHARE_MAX_FILE_MB`, plus the URL the file will have. For large files and for clients that can run `curl`. `overwrite: true` replaces an existing file in place. | `files:write` | writes |
 | `complete_upload` | Publishes a file uploaded through `create_upload_url`, or refreshes its record after an overwrite. Idempotent. | `files:write` | idempotent |
 | `publish_page` | Publishes an HTML document (inline, up to **3 MB**) as a page at `$SHARE_BASE_URL/<prefix>`, optionally behind a `password` (at least 8 characters, no leading or trailing whitespace) and with a future `expires_at`. `database: true` gives it a shared database (`window.shareDb`, section 11). Never overwrites. | `files:write` | writes |
 | `update_page` | Replaces the document of an existing page and keeps its URL. Title, description, language, expiry (`expires_at`, empty string to remove) `password` (empty string to remove) and `database` (`false` turns it off and keeps the data) keep their stored value unless restated; an expired page is refused until `expires_at` is given. With the `version` from `read_file` it refuses to overwrite a change made since that read. | `files:write` | **destructive**, idempotent |
@@ -230,7 +230,7 @@ Every tool returns readable text and the same data as `structuredContent` with a
 
 Schemas are the least common denominator every host's function calling accepts: flat objects, basic types, string enums, explicit `required`, a description on every field, no `anyOf`/`oneOf`/`$ref`/`additionalProperties`/`$schema`. `tests/mcp.test.mjs` asserts this on the real `tools/list` output.
 
-**Limits.** Vercel Functions reject request bodies above 4.5 MB, so `upload_file` accepts 3 MB of decoded content and points at `create_upload_url` above that. `publish_page` and `update_page` take the same 3 MB inline, and `read_file` returns up to the same 3 MB (the same ceiling applies to function responses, and base64 adds a third), with no presigned path: a document that large should link to its images, styles and scripts as files of their own. Files go up to 20 MB through the presigned URL, which is the share service's ceiling. Every OAuth artefact (pending request, code, access and refresh token) carries a fingerprint of `MCP_LOGIN_PASSPHRASE_HASH`, so changing the passphrase ends every grant made with the old one, including a code minted a moment before. Tool calls are rate limited per subject (120 per minute per instance), passphrase attempts per address (5 per 15 minutes), login pages for a client known only by its document (30 per minute per address, because each may fetch one), and the token and registration endpoints per address. These counters live in the memory of the running instance; a hard ceiling belongs in the Vercel Firewall. File content and secrets are never logged.
+**Limits.** Vercel Functions reject request bodies above 4.5 MB, so `upload_file` accepts 3 MB of decoded content and points at `create_upload_url` above that. `publish_page` and `update_page` take the same 3 MB inline, and `read_file` returns up to the same 3 MB (the same ceiling applies to function responses, and base64 adds a third), with no presigned path: a document that large should link to its images, styles and scripts as files of their own. Files go up to `SHARE_MAX_FILE_MB` through the presigned URL, which is the share service's ceiling. Every OAuth artefact (pending request, code, access and refresh token) carries a fingerprint of `MCP_LOGIN_PASSPHRASE_HASH`, so changing the passphrase ends every grant made with the old one, including a code minted a moment before. Tool calls are rate limited per subject (120 per minute per instance), passphrase attempts per address (5 per 15 minutes), login pages for a client known only by its document (30 per minute per address, because each may fetch one), and the token and registration endpoints per address. These counters live in the memory of the running instance; a hard ceiling belongs in the Vercel Firewall. File content and secrets are never logged.
 
 ### Environment variables
 
@@ -411,6 +411,7 @@ npm run build
    | `SHARE_API_TOKEN` | yes | Bearer token publishing clients send to `/api/*`. |
    | `SHARE_COOKIE_SECRET` | yes | Signs unlock cookies. A distinct secret, never `SHARE_API_TOKEN`. |
    | `SHARE_BASE_URL` | yes | Canonical base URL of the deployment, e.g. `https://share.example.com`. |
+   | `SHARE_MAX_FILE_MB` | no | Largest file accepted, in whole MB. The default is in `lib/config.ts`. Downloads stream through a function and count towards the plan's Blob storage and transfer, so mind both before raising it. |
    | `MCP_OAUTH_SECRET` | for `/mcp` | Signs every OAuth artefact. 32+ characters. |
    | `MCP_LOGIN_PASSPHRASE_HASH` | for `/mcp` | `npm run passphrase:hash` output. |
    | `ADMIN_SESSION_SECRET` | for `/admin` | Signs the panel's sessions. 32+ characters, not reused. |
