@@ -2,7 +2,6 @@
 
 import { Problem, api, copyText, el, usePasskey, wordingOf } from './common.js';
 import {
-  MAX_FILE_BYTES,
   MAX_PAGE_BYTES,
   SLUG,
   decodeHtml,
@@ -337,10 +336,11 @@ function filePicker({ multiple, accept, onpick }) {
 }
 
 function checkFiles(chosen) {
+  const maxMb = Number(document.body.dataset.maxFileMb);
   if (chosen.length === 0) throw new Problem(t.needsFile);
   for (const file of chosen) {
     if (file.size === 0) throw new Problem(t.emptyFile(file.name));
-    if (file.size > MAX_FILE_BYTES) throw new Problem(t.tooBig(file.name));
+    if (file.size > maxMb * 1024 * 1024) throw new Problem(t.tooBig(file.name, maxMb));
   }
 }
 

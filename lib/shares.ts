@@ -23,7 +23,7 @@ import crypto from 'node:crypto';
 import { hashPassword } from './auth.ts';
 import { PAGE_DB_ASSET_NAME, ensurePageDb } from './pageDb.ts';
 import { backoffBeforeRetry } from './conflictRetry.ts';
-import { getBaseUrl } from './config.ts';
+import { getBaseUrl, getMaxFileMb } from './config.ts';
 import {
   SLUG_REGEX,
   hasExpired,
@@ -40,9 +40,6 @@ import {
 
 export { SLUG_REGEX, hasExpired, isRejection, isValidAssetName };
 export type { ShareInputRejection };
-
-/** Largest single upload the service accepts, enforced by the presigned URL constraints. */
-export const MAX_FILE_SIZE = 20 * 1024 * 1024;
 
 /**
  * The blob an uploaded page's HTML lives in. It carries the reserved `__` prefix, so it is not an
@@ -155,15 +152,16 @@ export async function issueUploadUrls(
   if (files.length === 0) {
     return { error: 'At least one file must be declared in files array', status: 400 };
   }
+  const maxMb = getMaxFileMb();
   for (const f of files) {
     const refused = rejectFile(f);
     if (refused) return refused;
     if (typeof f.sizeBytes !== 'number' || !Number.isFinite(f.sizeBytes) || f.sizeBytes <= 0) {
       return { error: `File "${f.name}" must specify a positive numeric sizeBytes`, status: 400 };
     }
-    if (f.sizeBytes > MAX_FILE_SIZE) {
+    if (f.sizeBytes > maxMb * 1024 * 1024) {
       return {
-        error: `File "${f.name}" exceeds the maximum allowed size of 20 MB (${MAX_FILE_SIZE} bytes)`,
+        error: `File "${f.name}" exceeds the maximum allowed size of ${maxMb} MB`,
         status: 400,
       };
     }
