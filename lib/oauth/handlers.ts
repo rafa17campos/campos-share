@@ -20,8 +20,15 @@ import {
   getResourceUrl,
 } from '../mcp/config.ts';
 import { corsHeaders, preflight } from '../mcp/cors.ts';
-import { clientAddress, loginLimiter, registrationLimiter, tokenLimiter } from '../mcp/ratelimit.ts';
-import { clientAuthenticates, redirectUriMatches, registerClient, resolveClient, type ClientRecord } from './clients.ts';
+import { clientAddress, clientDocumentLimiter, loginLimiter, registrationLimiter, tokenLimiter } from '../mcp/ratelimit.ts';
+import {
+  clientAuthenticates,
+  isCimdClientId,
+  redirectUriMatches,
+  registerClient,
+  resolveClient,
+  type ClientRecord,
+} from './clients.ts';
 import { renderAuthorizePage, renderErrorPage } from './pages.ts';
 import {
   pkceChallengeMatches,
@@ -47,11 +54,21 @@ function json(body: unknown, status: number, extra: Record<string, string> = {})
   });
 }
 
-function html(body: string, status: number): Response {
-  return new Response(body, {
-    status,
-    headers: { 'Content-Type': 'text/html; charset=utf-8', ...NO_STORE, 'X-Robots-Tag': 'noindex, nofollow' },
-  });
+/**
+ * The pages run no script and no other site may frame them: a framed login could be dressed up as
+ * something else. `form-action` is left out on purpose: browsers apply it to the redirect that
+ * follows the form too, and that one goes to the client.
+ */
+const PAGE_HEADERS = {
+  'Content-Type': 'text/html; charset=utf-8',
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+  'X-Frame-Options': 'DENY',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Robots-Tag': 'noindex, nofollow',
+};
+
+function html(body: string, status: number, extra: Record<string, string> = {}): Response {
+  return new Response(body, { status, headers: { ...PAGE_HEADERS, ...NO_STORE, ...extra } });
 }
 
 function oauthError(error: string, description: string, status = 400, extra: Record<string, string> = {}) {
@@ -199,6 +216,15 @@ async function resolveRedirect(params: URLSearchParams): Promise<ResolvedRedirec
 
 async function authorizeGet(request: Request): Promise<Response> {
   const params = new URL(request.url).searchParams;
+  // Such a client makes this server fetch an address the visitor chose, before anyone has logged in.
+  if (isCimdClientId(params.get('client_id') ?? '')) {
+    const limit = clientDocumentLimiter.hit(clientAddress(request));
+    if (!limit.allowed) {
+      return html(renderErrorPage('Too many requests', 'Try again in a minute.'), 429, {
+        'Retry-After': String(limit.retryAfterSeconds),
+      });
+    }
+  }
   const resolved = await resolveRedirect(params);
   if (resolved instanceof Response) return resolved;
   const { client, redirectUri } = resolved;
@@ -238,7 +264,7 @@ async function authorizeGet(request: Request): Promise<Response> {
     renderAuthorizePage({
       action: `${getIssuer()}/oauth/authorize`,
       clientName: client.client_name,
-      clientId: client.client_id,
+      redirectUri,
       scopes: scope,
       requestToken: await signAuthRequest(pending),
     }),
@@ -271,7 +297,7 @@ async function authorizePost(request: Request): Promise<Response> {
       renderAuthorizePage({
         action: `${getIssuer()}/oauth/authorize`,
         clientName: pending.client_name,
-        clientId: pending.client_id,
+        redirectUri: pending.redirect_uri,
         scopes: pending.scope,
         requestToken,
         error,

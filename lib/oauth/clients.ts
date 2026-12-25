@@ -49,7 +49,7 @@ function constantTimeEquals(a: string, b: string): boolean {
   return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
-function isLoopback(url: URL): boolean {
+export function isLoopback(url: URL): boolean {
   const host = url.hostname;
   return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
 }
@@ -206,26 +206,38 @@ export function setCimdTransportForTesting(
   cimdCache.clear();
 }
 
-/** Addresses a server-side fetch must never reach: loopback, link-local, private ranges. */
+/**
+ * Addresses a server-side fetch must never reach: loopback, link-local, private, multicast and
+ * reserved ranges, and the NAT64 prefix, which can stand for any of the IPv4 ones. An IPv4 address
+ * written as IPv6 (`::ffff:…`) is matched against the IPv4 ranges.
+ */
+const PRIVATE_RANGES = new net.BlockList();
+for (const [address, prefix] of [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['224.0.0.0', 3],
+] as const) {
+  PRIVATE_RANGES.addSubnet(address, prefix, 'ipv4');
+}
+for (const [address, prefix] of [
+  ['::', 127],
+  ['64:ff9b::', 96],
+  ['fc00::', 7],
+  ['fe80::', 10],
+  ['ff00::', 8],
+] as const) {
+  PRIVATE_RANGES.addSubnet(address, prefix, 'ipv6');
+}
+
 export function isPrivateAddress(ip: string): boolean {
   const family = net.isIP(ip);
-  if (family === 4) {
-    const [a, b] = ip.split('.').map(Number);
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-  if (family === 6) {
-    const lower = ip.toLowerCase();
-    if (lower === '::' || lower === '::1') return true;
-    if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) return true;
-    if (lower.startsWith('::ffff:')) return isPrivateAddress(lower.slice(7));
-    return false;
-  }
-  return true;
+  return family === 0 || PRIVATE_RANGES.check(ip, family === 4 ? 'ipv4' : 'ipv6');
 }
 
 export function isCimdClientId(clientId: string): boolean {
@@ -246,6 +258,18 @@ export function isCimdClientId(clientId: string): boolean {
   return true;
 }
 
+/** The body as text, or null as soon as it goes over `maxBytes`: the rest is never downloaded. */
+async function readUpTo(response: Response, maxBytes: number): Promise<string | null> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength;
+    if (size > maxBytes) return null;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function fetchCimd(clientId: string): Promise<ClientRecord | null> {
   const cached = cimdCache.get(clientId);
   if (cached && cached.expiresAt > Date.now()) return cached.record;
@@ -259,20 +283,20 @@ async function fetchCimd(clientId: string): Promise<ClientRecord | null> {
   }
   if (addresses.length === 0 || addresses.some(isPrivateAddress)) return null;
 
-  let response: Response;
+  let text: string | null;
   try {
-    response = await cimdFetch(clientId, {
+    const response = await cimdFetch(clientId, {
       method: 'GET',
       headers: { Accept: 'application/json' },
       redirect: 'error',
       signal: AbortSignal.timeout(5000),
     });
+    if (!response.ok) return null;
+    text = await readUpTo(response, CIMD_MAX_BYTES);
   } catch {
     return null;
   }
-  if (!response.ok) return null;
-  const text = await response.text();
-  if (text.length > CIMD_MAX_BYTES) return null;
+  if (text === null) return null;
 
   let doc: Record<string, unknown>;
   try {

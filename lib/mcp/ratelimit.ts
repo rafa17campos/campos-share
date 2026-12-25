@@ -62,3 +62,5 @@ export const loginLimiter = new RateLimiter(5, 15 * 60 * 1000);
 export const tokenLimiter = new RateLimiter(60, 60 * 1000);
 /** Client registrations per address. */
 export const registrationLimiter = new RateLimiter(20, 60 * 60 * 1000);
+/** Login pages asked for by a client known only by the address of its document, per address. */
+export const clientDocumentLimiter = new RateLimiter(30, 60 * 1000);

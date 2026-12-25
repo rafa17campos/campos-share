@@ -13,8 +13,8 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { hashPassword } from '../lib/auth.ts';
 import { MemoryStorage, setStorageForTesting } from '../lib/storage.ts';
 import { closeMcpHandlerForTesting, serveMcp } from '../lib/mcp/server.ts';
-import { loginLimiter, registrationLimiter, tokenLimiter } from '../lib/mcp/ratelimit.ts';
-import { setCimdTransportForTesting } from '../lib/oauth/clients.ts';
+import { clientDocumentLimiter, loginLimiter, registrationLimiter, tokenLimiter } from '../lib/mcp/ratelimit.ts';
+import { isPrivateAddress, setCimdTransportForTesting } from '../lib/oauth/clients.ts';
 import {
   handleAuthorizationServerMetadata,
   handleAuthorize,
@@ -124,6 +124,7 @@ test.beforeEach(() => {
   loginLimiter.reset();
   tokenLimiter.reset();
   registrationLimiter.reset();
+  clientDocumentLimiter.reset();
   setCimdTransportForTesting(null, null);
 });
 
@@ -385,6 +386,36 @@ test('authorize validates client, redirect, PKCE, scope and resource before show
   assert.ok((await ok.text()).includes('files:read'), 'omitted scope means every scope');
 });
 
+test('the login page names the host the access goes to, whatever the client calls itself', async () => {
+  const pageFor = async (redirectUri) => {
+    const { body: client } = await register({ client_name: 'Claude', redirect_uris: [redirectUri] });
+    const { challenge } = pkce();
+    const page = await handleAuthorize(
+      new Request(
+        authorizeUrl({ response_type: 'code', client_id: client.client_id, code_challenge: challenge, code_challenge_method: 'S256' })
+      )
+    );
+    assert.equal(page.status, 200);
+    return page;
+  };
+  const destination = (html) => html.match(/<p class="destination">(.*?)<\/p>/)?.[1];
+
+  const page = await pageFor('https://claude.ai@evil.example/cb');
+  const html = await page.text();
+  assert.equal(destination(html), 'Access goes to <strong>evil.example</strong>', 'what comes before the @ is not the host');
+  assert.ok(html.includes('calls itself “Claude”'));
+  assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.equal(page.headers.get('x-frame-options'), 'DENY');
+  assert.doesNotMatch(page.headers.get('content-security-policy'), /form-action/, 'it would block the redirect to the client');
+
+  // A wrong passphrase shows the page again: with the same destination.
+  const again = await (await submitLogin(requestTokenFrom(html), 'wrong')).text();
+  assert.equal(destination(again), 'Access goes to <strong>evil.example</strong>');
+
+  assert.equal(destination(await (await pageFor('https://cl\u0430ude.ai/cb')).text()), 'Access goes to <strong>xn--clude-5ve.ai</strong>');
+  assert.match(destination(await (await pageFor('http://localhost:8123/cb')).text()), /an application on this device .*localhost:8123/);
+});
+
 test('a confidential client must authenticate at the token endpoint, by header or body', async () => {
   const { body: client } = await register({ redirect_uris: ['https://host.example/cb'], token_endpoint_auth_method: 'client_secret_basic' });
   const { verifier, code } = await obtainCode({ clientId: client.client_id, redirectUri: 'https://host.example/cb' });
@@ -514,6 +545,51 @@ test('CIMD: a document that supports only a confidential method is refused', asy
     )
   );
   assert.equal(response.status, 400);
+});
+
+test('CIMD: a document is read no further than its limit, and fetches are limited per address', async () => {
+  const { challenge } = pkce();
+  let served = 0;
+  let fetches = 0;
+  const endless = () =>
+    new ReadableStream({
+      pull(controller) {
+        served += 16 * 1024;
+        controller.enqueue(new Uint8Array(16 * 1024).fill(0x20));
+      },
+    });
+  setCimdTransportForTesting(
+    async () => {
+      fetches += 1;
+      return new Response(endless());
+    },
+    async () => ['93.184.216.34']
+  );
+  const ask = (n, address = '203.0.113.7') =>
+    handleAuthorize(
+      new Request(
+        authorizeUrl({ response_type: 'code', client_id: `https://h.example/${n}.json`, redirect_uri: 'https://h.example/cb', code_challenge: challenge, code_challenge_method: 'S256' }),
+        { headers: { 'x-forwarded-for': address } }
+      )
+    );
+  assert.equal((await ask(0)).status, 400);
+  assert.ok(served <= 128 * 1024, `${served} bytes of an endless document were read`);
+
+  for (let n = 1; n < 30; n++) assert.equal((await ask(n)).status, 400);
+  const refused = await ask(30);
+  assert.equal(refused.status, 429);
+  assert.ok(Number(refused.headers.get('retry-after')) > 0);
+  assert.equal(fetches, 30, 'nothing is fetched over the limit');
+  assert.equal((await ask(31, '203.0.113.8')).status, 400, 'another address has its own count');
+});
+
+test('CIMD: private, reserved and disguised addresses are told from public ones', () => {
+  for (const ip of ['127.0.0.1', '10.1.2.3', '172.31.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '198.18.0.1', '224.0.0.1', '255.255.255.255', '::', '::1', 'fe80::1', 'fe90::1', 'fd00::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '64:ff9b::a9fe:a9fe', 'not-an-address']) {
+    assert.equal(isPrivateAddress(ip), true, ip);
+  }
+  for (const ip of ['93.184.216.34', '172.32.0.1', '100.128.0.1', '2606:4700::1111', '::ffff:93.184.216.34']) {
+    assert.equal(isPrivateAddress(ip), false, ip);
+  }
 });
 
 test('CIMD: documents from private addresses, with a mismatched id, or without a path are refused', async () => {

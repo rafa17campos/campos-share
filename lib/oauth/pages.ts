@@ -7,6 +7,7 @@
  */
 
 import { escapeHtml } from '../renderer.ts';
+import { isLoopback } from './clients.ts';
 
 const STYLE = `
   :root { color-scheme: light; }
@@ -22,6 +23,7 @@ const STYLE = `
   .actions { display: flex; gap: .5rem; margin-top: 1.25rem; }
   button { flex: 1; padding: .65rem; border-radius: .5rem; border: 1px solid #cbd5e1; background: #fff; font-size: 1rem; cursor: pointer; }
   button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .destination { background: #eff6ff; border: 1px solid #bfdbfe; color: #0f172a; padding: .6rem .8rem; border-radius: .5rem; overflow-wrap: anywhere; }
   .error { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; padding: .6rem .8rem; border-radius: .5rem; }
 `;
 
@@ -49,10 +51,22 @@ ${body}
 </html>`;
 }
 
+/**
+ * Who gets the access, as the owner has to judge it. Anyone can register a client under any name, so
+ * the name proves nothing: the only fact is the host the browser is sent to. `URL.host` leaves out
+ * a `user@` in front of it and writes look-alike letters as punycode.
+ */
+function destinationOf(redirectUri: string): string {
+  const url = new URL(redirectUri);
+  // A pre-registered client may use an app's own scheme (`app:/callback`), which has no host.
+  const name = `<strong>${escapeHtml(url.host || redirectUri)}</strong>`;
+  return isLoopback(url) ? `an application on this device (${name})` : name;
+}
+
 export function renderAuthorizePage(input: {
   action: string;
   clientName: string;
-  clientId: string;
+  redirectUri: string;
   scopes: string[];
   requestToken: string;
   error?: string;
@@ -63,8 +77,9 @@ export function renderAuthorizePage(input: {
   const error = input.error ? `<p class="error">${escapeHtml(input.error)}</p>` : '';
   return page(
     'Authorize access',
-    `<h1>Authorize ${escapeHtml(input.clientName)}</h1>
-<p>An application identified as <code>${escapeHtml(input.clientId)}</code> asks for access to your shared files. Only you can grant it: enter the passphrase to continue.</p>
+    `<h1>Authorize access</h1>
+<p class="destination">Access goes to ${destinationOf(input.redirectUri)}</p>
+<p>The application calls itself “${escapeHtml(input.clientName)}”. Anyone can use that name, so check the address above. Enter the passphrase only if you have just started this connection yourself and that is where you expect it to go.</p>
 <ul>
 ${scopeItems}
 </ul>
