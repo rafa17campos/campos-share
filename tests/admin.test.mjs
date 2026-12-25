@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 process.env.SHARE_API_TOKEN = 'secret-test-token-xyz789';
 process.env.SHARE_COOKIE_SECRET = 'cookie-secret-test-abc123';
 process.env.SHARE_BASE_URL = 'https://share.example.invalid';
+process.env.SHARE_MAX_FILE_MB = '7';
 process.env.MCP_OAUTH_SECRET = 'test-oauth-signing-secret-with-enough-length-0123456789';
 process.env.MCP_LOGIN_PASSPHRASE_HASH = 'scrypt$N=32768$r=8$p=1$aa$bb';
 
@@ -215,6 +216,11 @@ test('a configured passkey logs in, ES256 or RS256', async () => {
     assert.match(await (await browser.send('GET', '/admin')).text(), /panel\.js/);
     assert.equal((await browser.send('GET', '/admin/api/shares')).status, 200);
   }
+});
+
+test('the panel is told the configured file limit', async () => {
+  configure([owner]);
+  assert.match(await (await (await loggedIn()).send('GET', '/admin')).text(), /data-max-file-mb="7"/);
 });
 
 test('a signature that is not exactly right does not log in', async () => {

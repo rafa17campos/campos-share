@@ -36,6 +36,7 @@ import {
   toShareSummary,
   type ShareInputRejection,
 } from '../shares.ts';
+import { getMaxFileMb } from '../config.ts';
 import { MAX_INLINE_BYTES, SCOPE_DELETE, SCOPE_READ, SCOPE_WRITE, getDefaultLang } from './config.ts';
 import { lcd, mimeFromFilename } from './schema.ts';
 import {
@@ -510,7 +511,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
     {
       title: 'Create an upload URL',
       description:
-        'Get a short-lived signed URL to upload one file directly with an HTTP PUT, for files up to 20 MB and for ' +
+        `Get a short-lived signed URL to upload one file directly with an HTTP PUT, for files up to ${getMaxFileMb()} MB and for ` +
         'clients that can run curl or code. The upload URL expires in 15 minutes and is bound to the exact content ' +
         'type and size you declare. After the PUT succeeds, call complete_upload with the returned path to publish ' +
         'the file; until then it is not public. Prefer upload_file for small text or binary content you already hold. ' +

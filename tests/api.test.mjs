@@ -23,6 +23,7 @@ const TEST_BASE_URL = 'https://share.example.invalid';
 process.env.SHARE_API_TOKEN = TEST_API_TOKEN;
 process.env.SHARE_COOKIE_SECRET = TEST_COOKIE_SECRET;
 process.env.SHARE_BASE_URL = TEST_BASE_URL;
+process.env.SHARE_MAX_FILE_MB = '7';
 
 function createApiRequest(url, method = 'GET', body = null, token = TEST_API_TOKEN, cookie = null) {
   const headers = new Headers();
@@ -70,15 +71,23 @@ test('API upload token issuance (POST /api/uploads)', async () => {
   const resMissingSize = await handleUploads(reqMissingSize);
   assert.equal(resMissingSize.status, 400);
 
-  // 4. File exceeding 20 MB
+  // 4. File exceeding the configured limit
   const reqTooLarge = createApiRequest('https://share.example.invalid/api/uploads', 'POST', {
     slug: 'large-test',
-    files: [{ name: 'video.mp4', contentType: 'video/mp4', sizeBytes: 25 * 1024 * 1024 }],
+    files: [{ name: 'video.mp4', contentType: 'video/mp4', sizeBytes: 7 * 1024 * 1024 + 1 }],
   });
   const resTooLarge = await handleUploads(reqTooLarge);
   assert.equal(resTooLarge.status, 400);
   const jsonTooLarge = await resTooLarge.json();
-  assert.ok(jsonTooLarge.error.includes('20 MB'));
+  assert.ok(jsonTooLarge.error.includes('7 MB'));
+
+  const resAtLimit = await handleUploads(
+    createApiRequest('https://share.example.invalid/api/uploads', 'POST', {
+      slug: 'large-test',
+      files: [{ name: 'video.mp4', contentType: 'video/mp4', sizeBytes: 7 * 1024 * 1024 }],
+    })
+  );
+  assert.equal(resAtLimit.status, 200);
 
   // 5. Success
   const reqSuccess = createApiRequest('https://share.example.invalid/api/uploads', 'POST', {
