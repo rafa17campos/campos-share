@@ -217,6 +217,24 @@ test('turning the database off keeps the data, deleting the page removes it, a f
   assert.equal(notBool.status, 400);
 });
 
+test('a page does not inherit the data of a deleted one with its name', async () => {
+  const storage = fresh();
+  await publishPage(storage, 'ciclo');
+  // The page is deleted while a write to its database is under way.
+  storage.readAssetForUpdate = async () => {
+    delete storage.readAssetForUpdate;
+    await deleteShare(storage, 'ciclo');
+    return null;
+  };
+  await writeDocument(storage, 'ciclo', 'c', 'set', 'a', { v: 1 });
+  assert.ok(storage.blobs.has(`ciclo/${PAGE_DB_ASSET_NAME}`));
+
+  await publishPage(storage, 'ciclo');
+  assert.deepEqual(await listDocuments(storage, 'ciclo', 'c'), []);
+  await writeDocument(storage, 'ciclo', 'c', 'set', 'b', { v: 2 });
+  assert.deepEqual((await listDocuments(storage, 'ciclo', 'c')).map((d) => d.id), ['b']);
+});
+
 test('the share listing says which pages have a database', async () => {
   const storage = fresh();
   await publishPage(storage, 'con-datos');

@@ -240,7 +240,7 @@ export interface StorageProvider {
   createUploadTokens(slug: string, files: UploadRequestFile[]): Promise<UploadTokensResult>;
   deleteShare(slug: string): Promise<void>;
   deleteBlobs(urls: string[]): Promise<void>;
-  /** Deletes one file only while it still carries `etag`; false, and nothing done, once somebody else wrote it. */
+  /** Deletes one file only while it still carries `etag`; false, and nothing done, once somebody else wrote or deleted it. */
   deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean>;
   /** Every share's record, or only those whose slug starts with `slugPrefix`, filtered before any record is read. */
   listAllShares(slugPrefix?: string): Promise<ShareMeta[]>;
@@ -490,7 +490,7 @@ export class VercelBlobStorage implements StorageProvider {
       await del(`${slug}/${filename}`, { token: this.token, ifMatch: etag });
       return true;
     } catch (err: unknown) {
-      if (isPreconditionFailed(err)) return false;
+      if (isPreconditionFailed(err) || isNotFound(err)) return false;
       throw err;
     }
   }

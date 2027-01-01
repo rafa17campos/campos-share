@@ -365,8 +365,12 @@ export async function createShare(
     passwordHash,
     ...(validated.database ? { database: true } : {}),
   };
-  // A page may be there without a record, left by a publication that did not finish.
-  const leftover = validated.kind === 'uploaded' ? await storage.headAsset(slug, PAGE_ASSET_NAME) : null;
+  // A page may be there without a record, left by a publication that did not finish, and so may a
+  // database, left by a write that was under way while its page was deleted.
+  const [leftover, leftoverDb] =
+    validated.kind === 'uploaded'
+      ? await Promise.all([storage.headAsset(slug, PAGE_ASSET_NAME), storage.headAsset(slug, PAGE_DB_ASSET_NAME)])
+      : [null, null];
   let rev: string;
   try {
     rev = await storage.saveMeta(slug, meta, { ifAbsent: true });
@@ -386,6 +390,8 @@ export async function createShare(
     };
     let stored: boolean;
     try {
+      // The data of an earlier page is not this one's.
+      if (leftoverDb) await storage.deleteAssetAt(slug, PAGE_DB_ASSET_NAME, leftoverDb.etag);
       stored = await storeFirstPage(storage, slug, validated.html, rev, leftover);
     } catch (err) {
       await takeBack();
