@@ -51,11 +51,12 @@ const SAFE_SCHEMES = new Set(['http:', 'https:', 'mailto:', 'tel:']);
  * `href` as the browser will see it, which is not what the markdown source says: marked passes
  * character references through into the attribute (`java&#x73;cript:` reaches the browser as
  * `javascript:`), and browsers drop ASCII whitespace and control characters inside a scheme
- * (`java\tscript:`). Only numeric references are decoded.
+ * (`java\tscript:`). Only numeric references and `&amp;` are decoded.
  */
 function decodeHref(href: string): string {
   return href
-    .replace(/&#(x[0-9a-f]+|[0-9]+);?/gi, (_, n: string) => {
+    .replace(/&(?:amp|#(x[0-9a-f]+|[0-9]+));?/gi, (_, n?: string) => {
+      if (n === undefined) return '&';
       const code = n[0] === 'x' || n[0] === 'X' ? parseInt(n.slice(1), 16) : parseInt(n, 10);
       return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
     })
@@ -65,13 +66,13 @@ function decodeHref(href: string): string {
 /**
  * `href` if it is relative or uses a scheme in SAFE_SCHEMES, otherwise "#".
  *
- * Any `&` left before the path once decoded is refused rather than guessed at, since the named
- * references a browser knows are too many to list.
+ * Any other reference before the path is refused rather than guessed at, since the named ones a
+ * browser knows are too many to list. An `&` that starts none is part of a name, and marked writes it
+ * as `&amp;`.
  */
 export function safeHref(href: string): string {
   const decoded = decodeHref(href);
-  const head = decoded.split(/[/?#]/, 1)[0];
-  if (head.includes('&')) return '#';
+  if (/^[^/?#]*&(?:#|\w+;)/.test(decoded)) return '#';
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(decoded);
   if (!scheme) return href;
   return SAFE_SCHEMES.has(scheme[1].toLowerCase() + ':') ? href : '#';
