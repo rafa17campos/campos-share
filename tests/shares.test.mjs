@@ -666,6 +666,8 @@ test('only files without a password can be fetched from other origins', async ()
   await seed(storage, 'docs', [['datos.json', '{}', 'application/json']]);
   const allowed = async (headers) => {
     const res = await fileRequest('docs/datos.json', headers);
+    const exposed = res.headers.get('access-control-expose-headers');
+    assert.equal(exposed, res.headers.has('access-control-allow-origin') ? 'Accept-Ranges, Content-Range, ETag' : null);
     return [res.status, res.headers.get('access-control-allow-origin')];
   };
   assert.deepEqual(await allowed({}), [200, '*']);

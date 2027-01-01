@@ -124,6 +124,7 @@ export async function GET(
   // without this its scripts could not fetch a file published next to it.
   if (!isProtected) {
     headers['Access-Control-Allow-Origin'] = '*';
+    headers['Access-Control-Expose-Headers'] = 'Accept-Ranges, Content-Range, ETag';
   }
   if (sandboxed) {
     headers['Content-Security-Policy'] = UNTRUSTED_CONTENT_POLICY;
