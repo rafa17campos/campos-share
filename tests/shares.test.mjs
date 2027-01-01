@@ -10,6 +10,7 @@ import { AssetConflictError, MemoryStorage, MetaConflictError, setStorageForTest
 import { createUnlockCookieValue, hashPassword, unlockBinding, verifyPassword } from '../lib/auth.ts';
 import { appendAssets, contentVersion, createShare, issueUploadUrls, removeAsset, replaceAssetContent, replaceShare, sweepOrphans, syncAssetFromStorage } from '../lib/shares.ts';
 import { POST as handleAddAssets } from '../app/api/shares/[slug]/assets/route.ts';
+import { GET as handleViewShare } from '../app/[slug]/route.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
 import { GET as handleGetOrphans, DELETE as handleDeleteOrphans } from '../app/api/shares/orphans/route.ts';
@@ -573,6 +574,37 @@ test('a replacement that protects the page holds against one that opens it meanw
   const result = await replaceShare(storage, 'pagina', pageBody('<p>private</p>', { password: 'a new password' }));
   assert.ok(await verifyPassword('a new password', result.meta.passwordHash));
   assert.equal((await storage.getMeta('pagina')).passwordHash, result.meta.passwordHash);
+});
+
+test('a visit under way while a page gets a password does not receive the new page', async () => {
+  const visit = () => handleViewShare(new Request('https://share.example.invalid/pagina'), { params: Promise.resolve({ slug: 'pagina' }) });
+  const storage = await watchedPage();
+  setStorageForTesting(storage);
+  let reads = 0;
+  const { getMeta } = storage;
+  storage.getMeta = (slug) => ((reads += 1), getMeta.call(storage, slug));
+  assert.match(await (await visit()).text(), /<p>old<\/p>/);
+  assert.equal(reads, 2);
+
+  interrupt(storage, 'getAsset', () => replaceShare(storage, 'pagina', pageBody('<p>private</p>', { password: 'a new password' })));
+  const during = await (await visit()).text();
+  assert.doesNotMatch(during, /private/);
+  assert.match(during, /type="password"/);
+
+  // A protected page is read as before.
+  reads = 0;
+  await visit();
+  assert.equal(reads, 1);
+
+  // One that never stops changing is not served on a guess.
+  await replaceShare(storage, 'pagina', pageBody('<p>open</p>', { password: null }));
+  const { getAsset } = storage;
+  storage.getAsset = async (...args) => {
+    const { meta } = await storage.readMeta('pagina');
+    await storage.saveMeta('pagina', meta);
+    return getAsset.apply(storage, args);
+  };
+  assert.equal((await visit()).status, 503);
 });
 
 test('a page that could not be stored is left with the stricter protection', async () => {
