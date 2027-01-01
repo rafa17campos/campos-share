@@ -332,7 +332,15 @@ test('the login page refuses a wrong passphrase, denies on cancel and rate-limit
   assert.ok(wrongHtml.includes('not right'));
   assert.ok(wrongHtml.includes('name="request"'), 'the form is shown again');
 
-  const denied = await submitLogin(requestToken, PASSPHRASE, 'deny');
+  // Sent from anywhere but the login page, a cancellation goes nowhere.
+  for (const headers of [{}, { origin: 'https://elsewhere.example' }, { origin: 'null' }]) {
+    const stray = await submitLogin(requestToken, '', 'deny', headers);
+    assert.equal(stray.status, 200);
+    assert.equal(stray.headers.get('location'), null);
+    assert.match(await stray.text(), /Cancelled/);
+  }
+
+  const denied = await submitLogin(requestToken, PASSPHRASE, 'deny', { origin: BASE });
   assert.equal(denied.status, 303);
   const deniedUrl = new URL(denied.headers.get('location'));
   assert.equal(deniedUrl.searchParams.get('error'), 'access_denied');

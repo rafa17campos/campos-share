@@ -295,6 +295,11 @@ async function authorizePost(request: Request): Promise<Response> {
   }
 
   if (String(form.get('decision')) !== 'allow') {
+    // Anyone can get a signed request for a client of their own and send it from another site. Only
+    // the button of the login page sends the browser on to the client.
+    if (request.headers.get('origin') !== new URL(getIssuer()).origin) {
+      return html(renderErrorPage('Cancelled', 'No access was given. You can close this page.'), 200);
+    }
     return redirectError(pending.redirect_uri, pending.state, 'access_denied', 'The resource owner denied the request');
   }
 
