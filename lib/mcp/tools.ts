@@ -546,7 +546,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
           curl_example: z.string().describe('A ready-to-run curl command for the upload.'),
         })
       ),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async (args, ctx) => {
       const denied = requireScope(ctx as ToolContext, SCOPE_WRITE);

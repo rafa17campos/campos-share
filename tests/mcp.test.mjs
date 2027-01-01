@@ -164,6 +164,7 @@ test('tools/list advertises the twelve tools with least-common-denominator schem
   assert.equal(byName.update_file.annotations.destructiveHint, true);
   assert.equal(byName.update_file.annotations.idempotentHint, true);
   assert.equal(byName.upload_file.annotations.destructiveHint, false);
+  assert.equal(byName.create_upload_url.annotations.destructiveHint, true, 'its URL can replace a file');
   assert.equal(byName.publish_page.annotations.destructiveHint, false);
   assert.equal(byName.update_page.annotations.destructiveHint, true);
   assert.equal(byName.update_page.annotations.idempotentHint, true);
