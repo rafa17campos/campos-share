@@ -186,6 +186,12 @@ export interface ContentForUpdate {
   etag: string;
 }
 
+/** What a save gave the record: its `rev`, by which its author can recognise it later, and its ETag. */
+export interface SavedMeta {
+  rev: string;
+  etag: string;
+}
+
 /** Saves of a record carry a fresh `rev`, so its bytes, and with them its ETag, never repeat. */
 function serializeMeta(meta: ShareMeta): { rev: string; body: string } {
   const rev = randomUUID();
@@ -227,8 +233,7 @@ export interface SaveMetaOptions {
 export interface StorageProvider {
   getMeta(slug: string): Promise<ShareMeta | null>;
   readMeta(slug: string): Promise<MetaRead | null>;
-  /** Returns the `rev` this save gave the record, by which its author can recognise it later. */
-  saveMeta(slug: string, meta: ShareMeta, options?: SaveMetaOptions): Promise<string>;
+  saveMeta(slug: string, meta: ShareMeta, options?: SaveMetaOptions): Promise<SavedMeta>;
   putAsset(
     slug: string,
     filename: string,
@@ -329,11 +334,11 @@ export class VercelBlobStorage implements StorageProvider {
     return this.readForUpdate(`${slug}/${filename}`);
   }
 
-  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<string> {
+  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<SavedMeta> {
     const metaPath = `${slug}/__meta.json`;
     const { rev, body } = serializeMeta(meta);
     try {
-      await put(metaPath, body, {
+      const { etag } = await put(metaPath, body, {
         access: BLOB_ACCESS,
         contentType: 'application/json; charset=utf-8',
         addRandomSuffix: false,
@@ -342,14 +347,14 @@ export class VercelBlobStorage implements StorageProvider {
         token: this.token,
         ...(options.ifMatch ? { ifMatch: options.ifMatch } : {}),
       });
-      return rev;
+      return { rev, etag };
     } catch (err: unknown) {
       const refused = isPreconditionFailed(err);
       // As in putAsset, a create-only put onto an existing record has no error of its own. The SDK
       // retries, so the record found may be the one just written: `rev` tells it apart.
       if (refused || options.ifAbsent) {
-        const now = await this.fetchBytes(metaPath).catch(() => null);
-        if (now && new TextDecoder().decode(now) === body) return rev;
+        const now = await this.readForUpdate(metaPath).catch(() => null);
+        if (now && new TextDecoder().decode(now.data) === body) return { rev, etag: now.etag };
         if (refused || now) throw new MetaConflictError(slug);
       }
       throw err;
@@ -622,19 +627,20 @@ export class MemoryStorage implements StorageProvider {
     return { meta: JSON.parse(text) as ShareMeta, etag: memoryEtag(entry.data) };
   }
 
-  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<string> {
+  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<SavedMeta> {
     if (options.ifMatch) {
       const current = this.blobs.get(`${slug}/__meta.json`);
       if (!current || memoryEtag(current.data) !== options.ifMatch) throw new MetaConflictError(slug);
     }
     if (options.ifAbsent && this.blobs.has(`${slug}/__meta.json`)) throw new MetaConflictError(slug);
     const { rev, body } = serializeMeta(meta);
+    const data = new TextEncoder().encode(body);
     this.blobs.set(`${slug}/__meta.json`, {
-      data: new TextEncoder().encode(body),
+      data,
       contentType: 'application/json; charset=utf-8',
       uploadedAt: new Date(),
     });
-    return rev;
+    return { rev, etag: memoryEtag(data) };
   }
 
   async putAsset(

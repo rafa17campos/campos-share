@@ -63,7 +63,7 @@ export type ShareInputRejection = {
   error: string;
   status: number;
   /** Names the reason for a caller that words it itself (the panel). `/api` and MCP answer with `error`. */
-  code?: 'slug-taken' | 'file-taken' | 'slug-invalid' | 'expired' | 'stale' | 'wrong-kind' | 'last-file' | 'not-found' | 'password-short';
+  code?: 'slug-taken' | 'file-taken' | 'slug-invalid' | 'expired' | 'stale' | 'wrong-kind' | 'last-file' | 'not-found' | 'password-short' | 'partly-replaced';
 };
 
 export type ShareInputAccepted = {
