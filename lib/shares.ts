@@ -502,7 +502,7 @@ async function planReplacement(
 }
 
 /**
- * Puts in the record of a page whatever `next` protects it with and it has not got yet, and nothing
+ * Puts in the record of a share whatever `next` protects it with and it has not got yet, and nothing
  * of what `next` opens. Returns the record as it is then.
  */
 async function tighten(
@@ -526,7 +526,7 @@ async function tighten(
   };
   const { rev, etag } = await storage.saveMeta(slug, meta, { ifMatch: current.etag });
   progress.tightened.rev = rev;
-  return { meta, etag };
+  return { meta: { ...meta, rev }, etag };
 }
 
 /**
@@ -625,13 +625,12 @@ async function tryToReplace(
       if (typeof expected !== 'string') return expected;
       ifMatch = expected;
     }
-    if (existing.kind === 'uploaded') {
-      current = await tighten(storage, slug, current, next, progress);
-    } else {
-      // The page of a folder is not served, so there is nothing to protect until the record says page.
+    // A folder too: its page is not served yet, but another replacement may be about to open it.
+    current = await tighten(storage, slug, current, next, progress);
+    if (existing.kind !== 'uploaded') {
       const leftovers = await findPageLeftovers(storage, slug);
       const now = await storage.getMeta(slug);
-      if (!now || now.rev !== existing.rev) throw new MetaConflictError(slug);
+      if (!now || now.rev !== current.meta.rev) throw new MetaConflictError(slug);
       await dropPageLeftovers(storage, slug, leftovers);
     }
     try {

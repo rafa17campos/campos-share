@@ -511,7 +511,8 @@ test('a refused replacement that tightened twice goes back to the original passw
   assert.equal(now.expiresAt, LATER);
 });
 
-test('a page is not opened by a replacement whose own page is no longer there', async () => {
+test('a page is not opened by a replacement whose own page is no longer there', async (t) => {
+  t.mock.method(console, 'error', () => {});
   // The one that opens stores its page, the private one is stored over it, and only then does the
   // first one go on to open the record. The private one may die right after storing its page.
   for (const kind of ['uploaded', 'generated']) {
@@ -549,13 +550,12 @@ test('a page is not opened by a replacement whose own page is no longer there', 
       // At no save may the record be open while the private page is the one it serves.
       storage.saveMeta = async (...args) => {
         const saved = await saveMeta.apply(storage, args);
-        const html = new TextDecoder().decode(storage.blobs.get('pagina/__page.html').data);
+        const html = new TextDecoder().decode(storage.blobs.get('pagina/__page.html')?.data);
         assert.ok(args[1].kind !== 'uploaded' || args[1].passwordHash || html !== '<p>private</p>', 'the private page was opened');
         return saved;
       };
       const protecting = replaceShare(storage, 'pagina', pageBody('<p>private</p>', { password: 'a new password' }));
-      const ended = await protecting.catch((err) => err);
-      assert.match(ended.message ?? ended.code ?? 'replaced', dies ? /died|partly-replaced/ : /^replaced$/);
+      assert.equal((await protecting).code, dies ? 'partly-replaced' : undefined);
       const opened = await opening;
       assert.ok(!('error' in opened), JSON.stringify(opened));
       assert.deepEqual(order, ['private is about to store', 'open stored', 'private stored']);
@@ -563,6 +563,35 @@ test('a page is not opened by a replacement whose own page is no longer there', 
       assert.equal(html === '<p>private</p>', Boolean((await storage.getMeta('pagina')).passwordHash), `${kind} ${dies}`);
     }
   }
+});
+
+test('of two replacements that turn a folder into a page at once, the private page is never the open one', async () => {
+  // The one that opens has looked at its own page and is about to save when the private one is stored.
+  const storage = new MemoryStorage();
+  await seed(storage, 'pagina', [['a.txt', 'a', 'text/plain']]);
+  const { saveMeta, putAsset } = storage;
+  let protecting;
+  storage.saveMeta = async (...args) => {
+    if (!protecting && args[1].kind === 'uploaded') {
+      // It stops right after storing its page, so nobody puts right what this save leaves.
+      await new Promise((resolve) => {
+        storage.putAsset = async (...put) => {
+          const written = await putAsset.apply(storage, put);
+          if (put[2] === '<p>private</p>') {
+            resolve();
+            await new Promise(() => {});
+          }
+          return written;
+        };
+        protecting = replaceShare(storage, 'pagina', pageBody('<p>private</p>', { password: 'a new password' }));
+      });
+    }
+    return saveMeta.apply(storage, args);
+  };
+  assert.equal((await replaceShare(storage, 'pagina', pageBody('<p>open</p>'))).meta.kind, 'uploaded');
+  const html = new TextDecoder().decode(storage.blobs.get('pagina/__page.html').data);
+  const { passwordHash } = await storage.getMeta('pagina');
+  assert.ok(html === '<p>open</p>' || passwordHash, `${html} ${passwordHash}`);
 });
 
 test('a replacement that protects the page holds against one that opens it meanwhile', async () => {
