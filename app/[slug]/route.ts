@@ -113,9 +113,8 @@ export async function GET(
     }
   }
 
-  // Determine standard Cache-Control header:
-  // Pages must revalidate (max-age=0, must-revalidate) because metadata/assets change on PUT.
-  // Only binary assets under immutable filenames are cached with immutable.
+  // A share can be changed in place and keep its URL, so every copy has to be revalidated. Its files
+  // follow the same rule.
   let cacheControl = 'public, max-age=0, must-revalidate';
   if (isProtected) {
     cacheControl = 'private, no-cache';

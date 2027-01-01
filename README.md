@@ -25,7 +25,7 @@ A lightweight Next.js service on Vercel backed by Vercel Blob, serving standalon
   * Standard Node.js runtime only—no edge-runtime exclusives, no proprietary caching.
 * **Direct Client Uploads (Bypassing Function Payload Ceilings)**:
   * Vercel Functions enforce a 4.5 MB payload ceiling (`FUNCTION_PAYLOAD_TOO_LARGE`).
-  * Binary assets bypass function bodies entirely: clients request a scoped upload token (`POST /api/uploads`) and upload directly to Vercel Blob. `POST /api/shares` is called only after assets land.
+  * Binary assets bypass function bodies entirely: clients request a presigned upload URL (`POST /api/uploads`) and upload directly to Vercel Blob. `POST /api/shares` is called only after assets land.
   * Ceiling for each file is `SHARE_MAX_FILE_MB`, enforced by token constraints.
 * **HTTP Caching that survives an update**:
   * A file can be replaced in place and keep its URL, so nothing is cached as immutable. Unprotected, unexpiring shares and files: `public, max-age=0, must-revalidate` with the store's `ETag`; a browser's `If-None-Match` goes through to Blob, which answers `304` without moving the bytes when nothing changed.
@@ -52,7 +52,7 @@ A lightweight Next.js service on Vercel backed by Vercel Blob, serving standalon
 All `/api/*` routes require `Authorization: Bearer <SHARE_API_TOKEN>`. Token validation uses constant-time comparison (`crypto.timingSafeEqual`). The one exception is `/api/db/*` (section 11), which also accepts the page token a page with a database carries.
 
 ### 1. `POST /api/uploads`
-Issues a scoped Blob client upload token before files move.
+Issues a presigned upload URL for each file before files move. `PUT` the bytes to `uploadUrl` with the declared `Content-Type`; it works for 15 minutes.
 * **Request**:
   ```json
   {
@@ -65,8 +65,12 @@ Issues a scoped Blob client upload token before files move.
 * **Response (`200 OK`)**:
   ```json
   {
-    "clientToken": "vercel_blob_client_...",
-    "prefix": "hotel-comparison/"
+    "slug": "hotel-comparison",
+    "prefix": "hotel-comparison/",
+    "tokens": [
+      { "name": "informe.pdf", "pathname": "hotel-comparison/informe.pdf", "uploadUrl": "https://..." }
+    ],
+    "validUntil": 1789410000000
   }
   ```
 * **Errors**: `400` (invalid or reserved slug / missing files / file above `SHARE_MAX_FILE_MB`), `401` (unauthorized), `409` (the slug already holds a file with that name, or is an uploaded page; create never overwrites).

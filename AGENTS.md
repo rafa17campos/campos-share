@@ -57,7 +57,7 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
   * `__meta.json` is the sole source of truth. Link expiry is a date comparison at read time; password protection is a constant-time scrypt hash comparison at read time.
   * Adding a feature that requires a database requires reopening this architectural decision first.
 * **Record writes are conditional**:
-  * `lib/shares.ts` changes a share through `mutateShare`: read the record with its ETag, compute the new record, `saveMeta` with `ifMatch`, retry on `MetaConflictError`. Adding, replacing, syncing and removing a single file all go through it. A write that starts from a read and saves unconditionally is a bug, because Blob has no transactions and the other caller's change would vanish. Creating a share is the same rule from nothing: `saveMeta` with `ifAbsent`, and the page's HTML only once the record has claimed the slug.
+  * `lib/shares.ts` changes a share through `mutateShare`: read the record with its ETag, compute the new record, `saveMeta` with `ifMatch`, retry on `MetaConflictError`. Adding, replacing, syncing and removing a single file all go through it. A write that starts from a read and saves unconditionally is a bug, because Blob has no transactions and the other caller's change would vanish. Creating a share is the same rule from nothing: `saveMeta` with `ifAbsent`, and the page's HTML only once the record has claimed the slug. Replacing a page writes what protects it first: a new password or an earlier expiry goes into the record before the HTML, and removing one goes after (`replaceShare`).
   * Prune blobs after the record is written, never before, so a write that loses the race deletes nothing.
 * **Single Storage Module (Repatriation Escape Hatch)**:
   * `@vercel/blob` must ONLY be imported and called inside `lib/storage.ts`.
@@ -74,6 +74,7 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
   * `og:image` is generated ONLY when the share has an image asset AND is neither password-protected nor expiring.
 * **Caching that survives an in-place update**:
   * Public, non-expiring share pages (`GET /[slug]`): `public, max-age=0, must-revalidate` with `ETag` and `304 Not Modified`.
+  * A single `Range` is answered with `206` (or `416`) and the same headers as the whole file; the SDK reports both as something else, see `getAsset` in `lib/storage.ts`.
   * Public, non-expiring raw assets (`GET /[slug]/<filename>`): `public, max-age=0, must-revalidate` with the store's `ETag`; `If-None-Match` is forwarded to Blob so an unchanged file is a `304` with no transfer. Never `immutable`: a file can be replaced behind the same URL (`overwrite` on `POST /api/uploads`, `update_file` in MCP).
   * Password-protected shares and assets: `private, no-cache`.
   * Expiring shares and assets: `private, max-age=0, must-revalidate`.
