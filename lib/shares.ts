@@ -445,10 +445,10 @@ type ReplaceProgress = {
     /** What the record goes back to if the replacement is refused. */
     before: Protection;
     after: Protection;
-    /** The record as the tightening saved it. */
-    rev: string;
-    /** The expiry the record had before this replacement touched it at all. */
-    firstExpiry: string | null | undefined;
+    /** The record as the tightening saved it, once the store has said so. */
+    rev?: string;
+    /** Whether any attempt changed the expiry. */
+    movedExpiry: boolean;
   };
 };
 
@@ -516,15 +516,16 @@ async function tighten(
   const after = { passwordHash: next.passwordHash || passwordHash, expiresAt: earlierExpiry(expiresAt, next.expiresAt) };
   if (sameProtection(after, current.meta)) return current;
   const meta = { ...current.meta, ...after };
-  const { rev, etag } = await storage.saveMeta(slug, meta, { ifMatch: current.etag });
   const earlier = progress.tightened;
+  // Noted before it is saved: a save whose answer gets lost may have happened.
   progress.tightened = {
     // The password found may be the one this replacement put there, kept by somebody else's write.
     before: { passwordHash: earlier && passwordHash === earlier.after.passwordHash ? earlier.before.passwordHash : passwordHash, expiresAt },
     after,
-    rev,
-    firstExpiry: earlier ? earlier.firstExpiry : expiresAt,
+    movedExpiry: Boolean(earlier?.movedExpiry) || (after.expiresAt || null) !== (expiresAt || null),
   };
+  const { rev, etag } = await storage.saveMeta(slug, meta, { ifMatch: current.etag });
+  progress.tightened.rev = rev;
   return { meta, etag };
 }
 
@@ -535,7 +536,7 @@ async function tighten(
  */
 async function untighten(storage: StorageProvider, slug: string, { page, tightened }: ReplaceProgress): Promise<boolean> {
   if (!tightened) return true;
-  const { before, after, rev, firstExpiry } = tightened;
+  const { before, after, rev, movedExpiry } = tightened;
   try {
     // The page it protects did get stored.
     if (page !== undefined && (await storage.headAsset(slug, PAGE_ASSET_NAME))?.etag === page) return false;
@@ -545,10 +546,18 @@ async function untighten(storage: StorageProvider, slug: string, { page, tighten
       expiresAt: meta.rev === rev ? before.expiresAt : meta.expiresAt,
     }));
     if (isRejection(restored)) return true; // the share is gone, and its record with it
-    return after.expiresAt === firstExpiry || restored.meta.expiresAt !== after.expiresAt;
+    return !movedExpiry || restored.meta.expiresAt !== after.expiresAt;
   } catch {
     return false;
   }
+}
+
+function partlyReplaced(slug: string, status: number): ShareInputRejection {
+  return {
+    error: `"${slug}" may not have been replaced as a whole, and the password or the expiry sent may have stayed. Send both again: reading it does not tell which password it has`,
+    status,
+    code: 'partly-replaced',
+  };
 }
 
 /**
@@ -562,7 +571,7 @@ async function untighten(storage: StorageProvider, slug: string, { page, tighten
  * than it was given. So each attempt goes: tighten the record, store the page, save the record, which
  * is when anything is loosened. It starts over when somebody else wrote the record in between, or,
  * before loosening it, when the page there is no longer its own. Refused, it takes the tightening
- * back, or answers `partly-replaced`; failing halfway, it leaves the stricter record.
+ * back, or answers `partly-replaced`; failing halfway, it leaves the stricter record and answers that.
  *
  * What that leaves: between the look at the page and the save that loosens the record, another
  * replacement may store a private page, which is served openly until that one finds that the record
@@ -580,14 +589,15 @@ export async function replaceShare(
     try {
       const result = await tryToReplace(storage, slug, body, options, progress);
       if (!isRejection(result) || (await untighten(storage, slug, progress))) return result;
-      return {
-        error: `"${slug}" changed while it was being replaced. It was not replaced as a whole, but the password or the expiry sent may have stayed; read it again before going on`,
-        status: 409,
-        code: 'partly-replaced',
-      };
+      return partlyReplaced(slug, 409);
     } catch (err) {
-      if (!(err instanceof MetaConflictError) || attempt >= MUTATION_ATTEMPTS) throw err;
-      await backoffBeforeRetry(attempt);
+      if (err instanceof MetaConflictError && attempt < MUTATION_ATTEMPTS) {
+        await backoffBeforeRetry(attempt);
+        continue;
+      }
+      if (!progress.tightened) throw err;
+      console.error('a page was left partly replaced', (err as Error)?.name, (err as Error)?.message);
+      return partlyReplaced(slug, 500);
     }
   }
 }

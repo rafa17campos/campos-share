@@ -138,7 +138,8 @@ Replaces metadata and asset set for an existing share, pruning obsolete blobs.
 * **Request**: Same payload as `POST /api/shares`. Assets uploaded beforehand via `POST /api/uploads`. Omitting `expiresAt` or `password` keeps the stored value.
   * For a page, a password or an earlier expiry is stored before the new document, and the removal of a password or a later expiry after it.
 * **Response (`200 OK`)**: Updated share record.
-* **Response (`409 Conflict`)**: The share has expired and the request omits `expiresAt`. Send a new date, or `null` to remove the expiry; a replace never drops an expiry unasked. Also when somebody else changed a page while it was being replaced and the password or expiry sent may have stayed in its record: read it again.
+* **Response (`409 Conflict`)**: The share has expired and the request omits `expiresAt`. Send a new date, or `null` to remove the expiry; a replace never drops an expiry unasked. Also, with `"code": "partly-replaced"`, when somebody else changed a page while it was being replaced and the password or expiry sent may have stayed in its record: send both again, because reading it does not tell which password it has.
+* **Response (`500`)** with the same `code`: the same, because the store failed halfway.
 
 ### 6. `DELETE /api/shares/{slug}`
 Deletes `<slug>/__meta.json` and all associated blobs under `<slug>/`.

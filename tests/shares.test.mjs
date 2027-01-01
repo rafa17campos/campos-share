@@ -554,8 +554,8 @@ test('a page is not opened by a replacement whose own page is no longer there', 
         return saved;
       };
       const protecting = replaceShare(storage, 'pagina', pageBody('<p>private</p>', { password: 'a new password' }));
-      if (dies) await assert.rejects(protecting, /died/);
-      else await protecting;
+      const ended = await protecting.catch((err) => err);
+      assert.match(ended.message ?? ended.code ?? 'replaced', dies ? /died|partly-replaced/ : /^replaced$/);
       const opened = await opening;
       assert.ok(!('error' in opened), JSON.stringify(opened));
       assert.deepEqual(order, ['private is about to store', 'open stored', 'private stored']);
@@ -607,12 +607,63 @@ test('a visit under way while a page gets a password does not receive the new pa
   assert.equal((await visit()).status, 503);
 });
 
-test('a page that could not be stored is left with the stricter protection', async () => {
+test('a page that could not be stored is left with the stricter protection, and the answer says so', async (t) => {
   const storage = await watchedPage();
   storage.beforePage = () => {
     throw new Error('store down');
   };
-  await assert.rejects(replaceShare(storage, 'pagina', pageBody('<p>new</p>', { password: 'a new password' })), /store down/);
+  const errors = t.mock.method(console, 'error', () => {});
+  const failed = await replaceShare(storage, 'pagina', pageBody('<p>new</p>', { password: 'a new password' }));
+  assert.deepEqual([failed.status, failed.code], [500, 'partly-replaced']);
+  assert.match(failed.error, /password.*Send both again/);
+  assert.match(errors.mock.calls[0].arguments.join(' '), /store down/);
+  assert.ok(await verifyPassword('a new password', (await storage.getMeta('pagina')).passwordHash));
+
+  // Without anything to protect it with, it is a failure like any other.
+  await assert.rejects(replaceShare(storage, 'pagina', pageBody('<p>new</p>')), /store down/);
+});
+
+test('a replacement that keeps losing the record says that its password may have stayed', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const storage = await watchedPage();
+  // Somebody else writes the record, keeping the password they find, every time the page is stored.
+  storage.beforePage = async () => {
+    const { meta, etag } = await storage.readMeta('pagina');
+    await storage.saveMeta('pagina', meta, { ifMatch: etag });
+  };
+  const failed = await replaceShare(storage, 'pagina', pageBody('<p>new</p>', { password: 'a new password' }));
+  assert.deepEqual([failed.status, failed.code], [500, 'partly-replaced']);
+  assert.ok(await verifyPassword('a new password', (await storage.getMeta('pagina')).passwordHash));
+});
+
+test('a tightening whose answer got lost is taken back, or owned up to, as any other', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const mine = pageBody('<p>mine</p>', { password: 'a new password' });
+  /** The next save happens, and whoever asked for it gets `error` instead of its answer. */
+  const loseAnswer = (storage, error) => {
+    const { saveMeta } = storage;
+    storage.saveMeta = async (...args) => {
+      storage.saveMeta = saveMeta;
+      await saveMeta.apply(storage, args);
+      throw error;
+    };
+  };
+
+  // Taken for a conflict, it starts over; the page has changed by then, so it is refused.
+  for (const [extra, code] of [[{}, 'stale'], [{ expiresAt: SOON }, 'partly-replaced']]) {
+    const storage = await watchedPage();
+    const ifVersion = (await storage.headAsset('pagina', '__page.html')).etag;
+    loseAnswer(storage, new MetaConflictError('pagina'));
+    interrupt(storage, 'readMeta', () => storage.putAsset('pagina', '__page.html', '<p>theirs</p>', 'text/html'), { when: () => storage.saveMeta === MemoryStorage.prototype.saveMeta });
+    const refused = await replaceShare(storage, 'pagina', { ...mine, ...extra }, { ifVersion });
+    assert.equal(refused.code, code);
+    assert.equal((await storage.getMeta('pagina')).passwordHash, null);
+  }
+
+  // Any other error ends it there.
+  const storage = await watchedPage();
+  loseAnswer(storage, new Error('store down'));
+  assert.equal((await replaceShare(storage, 'pagina', mine)).code, 'partly-replaced');
   assert.ok(await verifyPassword('a new password', (await storage.getMeta('pagina')).passwordHash));
 });
 
