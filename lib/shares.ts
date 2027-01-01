@@ -352,6 +352,15 @@ async function storeFirstPage(
 }
 
 /**
+ * Stores again a page just published, with the record at `rev`, if it is gone: the sweep may have
+ * found a leftover with the same bytes, and so the same ETag, right before the record said page.
+ */
+async function restoreFirstPage(storage: StorageProvider, slug: string, html: string, rev: string): Promise<void> {
+  if (await storage.headAsset(slug, PAGE_ASSET_NAME)) return;
+  if ((await storage.getMeta(slug))?.rev === rev) await storeFirstPage(storage, slug, html, rev);
+}
+
+/**
  * Creates a share from validated input. Every file it names has to exist already. The record is
  * written only if the slug still has none, so of two callers creating the same share one gets a
  * conflict instead of silently replacing the other's.
@@ -407,6 +416,7 @@ export async function createShare(
     try {
       await dropPageLeftovers(storage, slug, leftovers);
       stored = await storeFirstPage(storage, slug, validated.html, rev);
+      if (stored) await restoreFirstPage(storage, slug, validated.html, rev);
     } catch (err) {
       await takeBack();
       throw err;
@@ -642,13 +652,14 @@ async function tryToReplace(
     const opens = existing.kind !== 'uploaded' || !sameProtection(next, current.meta);
     if (opens && (await storage.headAsset(slug, PAGE_ASSET_NAME))?.etag !== progress.page) throw new MetaConflictError(slug);
   }
-  await storage.saveMeta(slug, next, { ifMatch: current.etag });
+  const { rev } = await storage.saveMeta(slug, next, { ifMatch: current.etag });
 
   const keep = new Set(next.assets.map((a) => a.name));
   const obsolete = existing.assets.filter((a) => !keep.has(a.name)).map((a) => a.name);
   // A folder has no page and no database: both go with the page they belonged to.
-  if (existing.kind === 'uploaded' && next.kind !== 'uploaded') obsolete.push(PAGE_ASSET_NAME, PAGE_DB_ASSET_NAME);
+  if (existing.kind === 'uploaded' && next.kind !== 'uploaded') obsolete.push(...PAGE_BLOBS);
   if (obsolete.length > 0) await storage.deleteBlobs(obsolete.map((name) => `${slug}/${name}`));
+  if (html !== null && existing.kind !== 'uploaded') await restoreFirstPage(storage, slug, html, rev);
   if (next.database && !existing.database) await ensurePageDb(storage, slug);
   return { meta: next, created: false, ...(html !== null ? { pageVersion: contentVersion(progress.page as string) } : {}) };
 }
@@ -875,7 +886,8 @@ function isOrphan(meta: ShareMeta | null, name: string): boolean {
  * right before, names it if it ever will. The one way back is to upload it again: other bytes change
  * its ETag, and its age, also read again, tells if the store renewed it. Between that and the deletion
  * there are two requests to the store; an upload that lands there with the same bytes is lost, and
- * publishing it then says that it does not exist.
+ * publishing it then says that it does not exist. A page published there with the bytes of an old
+ * leftover would be lost too, so who publishes it looks at it once more (`restoreFirstPage`).
  */
 export async function sweepOrphans(storage: StorageProvider): Promise<SweepResult> {
   const cutoff = Date.now() - SWEEP_AGE_MS;

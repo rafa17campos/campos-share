@@ -1006,6 +1006,28 @@ test('a sweep never takes a file that is being published', async () => {
   }
 });
 
+test('a page with the bytes of an old leftover survives a sweep that was about to delete that one', async () => {
+  for (const [publish, last] of [[createShare, 'putAsset'], [replaceShare, 'putAsset'], [replaceShare, 'saveMeta']]) {
+    const storage = new MemoryStorage();
+    if (publish === replaceShare) await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+    put(storage, 'docs/__page.html', 2 * DAY, '<p>x</p>');
+    // The sweep has decided to delete the leftover, and does it once the page is published this far.
+    let published;
+    let sweep;
+    interrupt(storage, 'deleteAssetAt', () => new Promise((resume) => {
+      interrupt(storage, last, async () => {
+        resume();
+        await sweep;
+      }, { after: true });
+      published = publish(storage, 'docs', pageBody('<p>x</p>'));
+    }));
+    sweep = sweepOrphans(storage);
+    await sweep;
+    assert.equal((await published).meta?.kind, 'uploaded');
+    assert.equal(new TextDecoder().decode(storage.blobs.get('docs/__page.html')?.data), '<p>x</p>', `${publish.name} ${last}`);
+  }
+});
+
 test('the sweep keeps the files of a record it cannot read, or that has just gone', async () => {
   const storage = new MemoryStorage();
   put(storage, 'rota/__meta.json', 2 * DAY, 'not json');
