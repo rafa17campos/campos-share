@@ -51,6 +51,8 @@ A lightweight Next.js service on Vercel backed by Vercel Blob, serving standalon
 
 All `/api/*` routes require `Authorization: Bearer <SHARE_API_TOKEN>`. Token validation uses constant-time comparison (`crypto.timingSafeEqual`). The one exception is `/api/db/*` (section 11), which also accepts the page token a page with a database carries.
 
+A refusal is `{ "error": "..." }`, for a person to read. That of a write also has a `code` when a caller may want to tell it from others: `slug-invalid` and `password-short` (`400`); `not-found` (`404`); `slug-taken`, `file-taken`, `wrong-kind` (a page where a folder is needed) and `expired` (`409`); and `partly-replaced` (`409` or `500`, section 5).
+
 ### 1. `POST /api/uploads`
 Issues a presigned upload URL for each file before files move. `PUT` the bytes to `uploadUrl` with the declared `Content-Type`; it works for 15 minutes.
 * **Request**:

@@ -62,7 +62,7 @@ export function readSha256(raw: unknown): string | undefined | ShareInputRejecti
 export type ShareInputRejection = {
   error: string;
   status: number;
-  /** Names the reason for a caller that words it itself (the panel). `/api` and MCP answer with `error`. */
+  /** Names the reason for a program: the panel, which words it itself, and the callers of `/api`. MCP answers with `error`. */
   code?: 'slug-taken' | 'file-taken' | 'slug-invalid' | 'expired' | 'stale' | 'wrong-kind' | 'last-file' | 'not-found' | 'password-short' | 'partly-replaced';
 };
 
@@ -125,7 +125,7 @@ export function isRejection<T extends object>(
 }
 
 export function rejectionResponse(rejection: ShareInputRejection): Response {
-  return new Response(JSON.stringify({ error: rejection.error }), {
+  return new Response(JSON.stringify({ error: rejection.error, code: rejection.code }), {
     status: rejection.status,
     headers: { 'Content-Type': 'application/json' },
   });

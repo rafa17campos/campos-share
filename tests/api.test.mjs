@@ -685,6 +685,27 @@ test('Each declared file gets its own URL bound to its own pathname', async () =
   );
 });
 
+test('a refusal that a program may want to tell from others carries its code', async (t) => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  const page = (extra) => ({ slug: 'page', title: 'T', lang: 'es', kind: 'uploaded', html: '<p>x</p>', ...extra });
+  const create = (body) => handleCreateShare(createApiRequest('https://share.example.invalid/api/shares', 'POST', body));
+  const answer = async (res) => {
+    const { error, ...rest } = await res.json();
+    assert.equal(typeof error, 'string');
+    return [res.status, rest];
+  };
+  assert.equal((await create(page())).status, 201);
+  assert.deepEqual(await answer(await create(page())), [409, { code: 'slug-taken' }]);
+  assert.deepEqual(await answer(await create(page({ slug: 'other', password: 'short' }))), [400, { code: 'password-short' }]);
+  assert.deepEqual(await answer(await create(page({ slug: 'other', title: '' }))), [400, {}]);
+
+  t.mock.method(console, 'error', () => {});
+  storage.putAsset = () => Promise.reject(new Error('store down'));
+  const update = createApiRequest('https://share.example.invalid/api/shares/page', 'PUT', page({ password: 'a new password' }));
+  assert.deepEqual(await answer(await handleUpdateShare(update, { params: Promise.resolve({ slug: 'page' }) })), [500, { code: 'partly-replaced' }]);
+});
+
 test('An uploaded page is sandboxed into an opaque origin; a generated one is not', async () => {
   const storage = new MemoryStorage();
   setStorageForTesting(storage);
