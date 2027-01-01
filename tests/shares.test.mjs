@@ -740,6 +740,25 @@ function interrupt(storage, method, meanwhile, { when = () => true, after = fals
   };
 }
 
+test('the sweep takes what an earlier page left in a folder', async () => {
+  const storage = new MemoryStorage();
+  await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+  for (const name of ['__page.html', '__db.json']) put(storage, `docs/${name}`, 2 * DAY);
+  put(storage, 'docs/a.txt', 2 * DAY);
+  age(storage, 'docs/__meta.json', 2 * DAY);
+  await seed(storage, 'otra', [['a.txt', 'a', 'text/plain']]);
+  put(storage, 'otra/__page.html', DAY / 2);
+  assert.deepEqual(await sweepOrphans(storage), { prefixes: [], files: ['docs/__page.html', 'docs/__db.json'] });
+  assert.deepEqual([...storage.blobs.keys()].sort(), ['docs/__meta.json', 'docs/a.txt', 'otra/__meta.json', 'otra/__page.html', 'otra/a.txt']);
+});
+
+test('a new folder starts without what an earlier page left', async () => {
+  const storage = new MemoryStorage();
+  for (const name of ['__page.html', '__db.json', 'a.txt']) put(storage, `docs/${name}`, 0);
+  assert.ok((await createShare(storage, 'docs', folderOf('a.txt'))).created);
+  assert.deepEqual([...storage.blobs.keys()].sort(), ['docs/__meta.json', 'docs/a.txt']);
+});
+
 test('a file too old to be told from an abandoned one is not published, unless the record already names it', async () => {
   const storage = new MemoryStorage();
   await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);

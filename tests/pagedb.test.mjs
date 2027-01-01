@@ -217,22 +217,57 @@ test('turning the database off keeps the data, deleting the page removes it, a f
   assert.equal(notBool.status, 400);
 });
 
-test('a page does not inherit the data of a deleted one with its name', async () => {
-  const storage = fresh();
-  await publishPage(storage, 'ciclo');
-  // The page is deleted while a write to its database is under way.
-  storage.readAssetForUpdate = async () => {
-    delete storage.readAssetForUpdate;
-    await deleteShare(storage, 'ciclo');
-    return null;
+test('a page does not inherit the data of an earlier one with its name', async () => {
+  const text = [{ name: 'a.txt', contentType: 'text/plain' }];
+  const folder = { title: 't', lang: 'es', kind: 'generated', assets: text };
+  const page = { title: 't', lang: 'es', kind: 'uploaded', html: '<p>nueva</p>', database: true };
+  const steps = {
+    page: async (storage) => assert.ok((await createShare(storage, 'ciclo', page)).created),
+    folder: async (storage) => {
+      await storage.putAsset('ciclo', 'a.txt', 'a', 'text/plain');
+      assert.ok((await createShare(storage, 'ciclo', folder)).created);
+    },
+    'folder to page': async (storage) => assert.equal((await replaceShare(storage, 'ciclo', page)).meta.kind, 'uploaded'),
+    'page to folder': async (storage) => {
+      await storage.putAsset('ciclo', 'a.txt', 'a', 'text/plain');
+      assert.equal((await replaceShare(storage, 'ciclo', folder)).meta.kind, 'generated');
+    },
+    delete: (storage) => deleteShare(storage, 'ciclo'),
   };
-  await writeDocument(storage, 'ciclo', 'c', 'set', 'a', { v: 1 });
-  assert.ok(storage.blobs.has(`ciclo/${PAGE_DB_ASSET_NAME}`));
+  // The first step of each path happens while a write to the database of the first page is under way.
+  for (const path of [['delete', 'page'], ['delete', 'folder', 'folder to page'], ['page to folder', 'folder to page']]) {
+    const storage = fresh();
+    await publishPage(storage, 'ciclo');
+    storage.readAssetForUpdate = async () => {
+      delete storage.readAssetForUpdate;
+      await steps[path[0]](storage);
+      return null;
+    };
+    await writeDocument(storage, 'ciclo', 'c', 'set', 'a', { v: 1 });
+    assert.ok(storage.blobs.has(`ciclo/${PAGE_DB_ASSET_NAME}`), path.join());
 
-  await publishPage(storage, 'ciclo');
-  assert.deepEqual(await listDocuments(storage, 'ciclo', 'c'), []);
-  await writeDocument(storage, 'ciclo', 'c', 'set', 'b', { v: 2 });
-  assert.deepEqual((await listDocuments(storage, 'ciclo', 'c')).map((d) => d.id), ['b']);
+    for (const step of path.slice(1)) await steps[step](storage);
+    assert.deepEqual(await listDocuments(storage, 'ciclo', 'c'), [], path.join());
+    await writeDocument(storage, 'ciclo', 'c', 'set', 'b', { v: 2 });
+    assert.deepEqual((await listDocuments(storage, 'ciclo', 'c')).map((d) => d.id), ['b'], path.join());
+    assert.equal(new TextDecoder().decode(storage.blobs.get('ciclo/__page.html').data), '<p>nueva</p>');
+  }
+});
+
+test('a folder that becomes a page keeps what somebody wrote after turning it into one first', async () => {
+  const storage = fresh();
+  await storage.putAsset('ciclo', 'a.txt', 'a', 'text/plain');
+  await createShare(storage, 'ciclo', { title: 't', lang: 'es', kind: 'generated', assets: [{ name: 'a.txt', contentType: 'text/plain' }] });
+  const page = (html) => ({ title: 't', lang: 'es', kind: 'uploaded', html, database: true });
+  const { headAsset } = storage;
+  storage.headAsset = async (...args) => {
+    storage.headAsset = headAsset;
+    await replaceShare(storage, 'ciclo', page('<p>theirs</p>'));
+    await writeDocument(storage, 'ciclo', 'c', 'set', 'a', 1);
+    return headAsset.apply(storage, args);
+  };
+  await replaceShare(storage, 'ciclo', page('<p>mine</p>'));
+  assert.equal((await listDocuments(storage, 'ciclo', 'c')).length, 1);
 });
 
 test('the share listing says which pages have a database', async () => {

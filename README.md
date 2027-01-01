@@ -166,7 +166,7 @@ Removes one file and prunes its blob. A generated share must keep at least one f
 ### 10. `POST /api/shares/orphans`
 Deletes what was uploaded and never published. Nothing runs it on a schedule.
 * A `<slug>/` prefix without `__meta.json`, once its newest blob is over 24 hours old.
-* In a share that exists, files over 24 hours old that its record does not name. `__meta.json`, `__page.html` and `__db.json` are never touched.
+* In a share that exists, files over 24 hours old that its record does not name. `__meta.json` is never touched, nor are the `__page.html` and `__db.json` of a page; in a folder those two are leftovers of an earlier page and go too.
 * The file's age and the record are read again right before each deletion, so a file uploaded again since it was listed is kept.
 * A file that no record names can be published for 23 hours after its upload; then it has to be uploaded again (`"overwrite": true`). That hour keeps the sweep away from a file being published.
 * **Response (`200 OK`)**: `{ "sweptPrefixes": ["old-upload"], "count": 1, "sweptFiles": ["hotel-comparison/borrador.pdf"] }`; `count` is the number of prefixes.

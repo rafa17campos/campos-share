@@ -15,7 +15,6 @@ import {
   isReservedAssetName,
   type AssetHead,
   type MetaRead,
-  type PutAssetOptions,
   type ShareAsset,
   type ShareMeta,
   type StorageProvider,
@@ -296,6 +295,23 @@ async function mutateShare(
   }
 }
 
+/** The blobs that belong to a page and to nothing else. */
+const PAGE_BLOBS = [PAGE_ASSET_NAME, PAGE_DB_ASSET_NAME];
+
+/**
+ * A share that was not a page starts without the document and the data of an earlier one: a
+ * publication that did not finish, or a write under way while its page was deleted, can leave them
+ * behind. They are looked up before the caller makes sure that the share is not a page, so what is
+ * deleted afterwards is never the work of a page that came since.
+ */
+function findPageLeftovers(storage: StorageProvider, slug: string): Promise<(AssetHead | null)[]> {
+  return Promise.all(PAGE_BLOBS.map((name) => storage.headAsset(slug, name)));
+}
+
+async function dropPageLeftovers(storage: StorageProvider, slug: string, found: (AssetHead | null)[]): Promise<void> {
+  await Promise.all(found.map((head, i) => head && storage.deleteAssetAt(slug, PAGE_BLOBS[i], head.etag)));
+}
+
 function alreadyExists(slug: string): ShareInputRejection {
   return { error: `Share "${slug}" already exists`, status: 409, code: 'slug-taken' };
 }
@@ -309,13 +325,11 @@ async function storeFirstPage(
   storage: StorageProvider,
   slug: string,
   html: string,
-  rev: string,
-  leftover: AssetHead | null
+  rev: string
 ): Promise<boolean> {
-  let condition: PutAssetOptions = leftover?.exists ? { ifMatch: leftover.etag } : { ifAbsent: true };
   for (let attempt = 1; ; attempt++) {
     try {
-      await storage.putAsset(slug, PAGE_ASSET_NAME, html, 'text/html; charset=utf-8', condition);
+      await storage.putAsset(slug, PAGE_ASSET_NAME, html, 'text/html; charset=utf-8', { ifAbsent: true });
       return true;
     } catch (err) {
       if (!(err instanceof AssetConflictError)) throw err;
@@ -328,7 +342,6 @@ async function storeFirstPage(
       }
       // Deleted since: the way is free.
       if (attempt === 3) throw err;
-      condition = { ifAbsent: true };
     }
   }
 }
@@ -368,12 +381,7 @@ export async function createShare(
     passwordHash,
     ...(validated.database ? { database: true } : {}),
   };
-  // A page may be there without a record, left by a publication that did not finish, and so may a
-  // database, left by a write that was under way while its page was deleted.
-  const [leftover, leftoverDb] =
-    validated.kind === 'uploaded'
-      ? await Promise.all([storage.headAsset(slug, PAGE_ASSET_NAME), storage.headAsset(slug, PAGE_DB_ASSET_NAME)])
-      : [null, null];
+  const leftovers = await findPageLeftovers(storage, slug);
   let rev: string;
   try {
     ({ rev } = await storage.saveMeta(slug, meta, { ifAbsent: true }));
@@ -393,9 +401,8 @@ export async function createShare(
     };
     let stored: boolean;
     try {
-      // The data of an earlier page is not this one's.
-      if (leftoverDb) await storage.deleteAssetAt(slug, PAGE_DB_ASSET_NAME, leftoverDb.etag);
-      stored = await storeFirstPage(storage, slug, validated.html, rev, leftover);
+      await dropPageLeftovers(storage, slug, leftovers);
+      stored = await storeFirstPage(storage, slug, validated.html, rev);
     } catch (err) {
       await takeBack();
       throw err;
@@ -404,6 +411,9 @@ export async function createShare(
       await takeBack();
       return { error: `Somebody else wrote to "${slug}" while it was being published; it was not published. Try again`, status: 409 };
     }
+  } else {
+    // A folder serves neither, so it does not fail for them: the sweep has another go.
+    await dropPageLeftovers(storage, slug, leftovers).catch(() => undefined);
   }
   if (meta.database) await ensurePageDb(storage, slug);
   return { meta, created: true };
@@ -601,8 +611,15 @@ async function tryToReplace(
       if (typeof expected !== 'string') return expected;
       ifMatch = expected;
     }
-    // The page of a folder is not served, so there is nothing to protect until the record says page.
-    if (existing.kind === 'uploaded') current = await tighten(storage, slug, current, next, progress);
+    if (existing.kind === 'uploaded') {
+      current = await tighten(storage, slug, current, next, progress);
+    } else {
+      // The page of a folder is not served, so there is nothing to protect until the record says page.
+      const leftovers = await findPageLeftovers(storage, slug);
+      const now = await storage.getMeta(slug);
+      if (!now || now.rev !== existing.rev) throw new MetaConflictError(slug);
+      await dropPageLeftovers(storage, slug, leftovers);
+    }
     try {
       progress.page = (await storage.putAsset(slug, PAGE_ASSET_NAME, html, 'text/html; charset=utf-8', { ifMatch })).etag;
     } catch (err) {
@@ -831,14 +848,15 @@ export type SweepResult = {
 
 /** Whether the record, or the lack of one, leaves a stored file to nobody. */
 function isOrphan(meta: ShareMeta | null, name: string): boolean {
-  if (!meta) return true;
+  if (!meta || (meta.kind === 'generated' && PAGE_BLOBS.includes(name))) return true;
   return !isReservedAssetName(name) && !meta.assets.some((a) => a.name === name);
 }
 
 /**
  * Deletes what was uploaded and never published: everything under a prefix without a record, once
  * its newest file is older than SWEEP_AGE_MS, and the files older than that in a share whose record
- * does not name them. A share's own blobs (its record, page and database) are never touched.
+ * does not name them. The record of a share, and the document and database of a page, are never touched;
+ * in a folder those two are leftovers as well.
  *
  * What is deleted can no longer be published (see PUBLISHABLE_AGE_MS), so the record, read again
  * right before, names it if it ever will. The one way back is to upload it again, and its age, also
