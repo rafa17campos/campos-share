@@ -45,47 +45,44 @@ const PLAIN_TEXT_EXTENSIONS = [
   'toml',
 ];
 
-// Raw HTML inside a source file is dropped rather than passed through: a markdown asset is not an
-// uploaded page, and letting one emit <script> would give it the reach we deliberately took away
-// from pages by sandboxing them.
-const marked = new Marked({ gfm: true, breaks: false });
-marked.use({
-  renderer: {
-    html: () => '',
-  },
-  // A share page is not sandboxed, so a link or image is limited to schemes that cannot run code:
-  // `javascript:` would run on this origin, next to every other share, and `data:` / `vbscript:`
-  // and the rest have no business in a note. Anything else becomes an inert "#".
-  walkTokens(token) {
-    if (token.type === 'link' || token.type === 'image') {
-      token.href = safeHref(token.href);
-    }
-  },
-});
-
 const SAFE_SCHEMES = new Set(['http:', 'https:', 'mailto:', 'tel:']);
 
 /**
- * `href` if it is relative or uses a scheme in SAFE_SCHEMES, otherwise "#".
- *
- * The decision is made on what the browser will see, not on the markdown source: marked passes
+ * `href` as the browser will see it, which is not what the markdown source says: marked passes
  * character references through into the attribute (`java&#x73;cript:` reaches the browser as
  * `javascript:`), and browsers drop ASCII whitespace and control characters inside a scheme
- * (`java\tscript:`). Numeric references are decoded here; any other `&` before the path is
- * refused rather than guessed at, since the named references a browser knows are too many to list.
+ * (`java\tscript:`). Only numeric references are decoded.
  */
-export function safeHref(href: string): string {
-  const decoded = href
+function decodeHref(href: string): string {
+  return href
     .replace(/&#(x[0-9a-f]+|[0-9]+);?/gi, (_, n: string) => {
       const code = n[0] === 'x' || n[0] === 'X' ? parseInt(n.slice(1), 16) : parseInt(n, 10);
       return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
     })
     .replace(/[\u0000-\u0020\u007f]/g, '');
+}
+
+/**
+ * `href` if it is relative or uses a scheme in SAFE_SCHEMES, otherwise "#".
+ *
+ * Any `&` left before the path once decoded is refused rather than guessed at, since the named
+ * references a browser knows are too many to list.
+ */
+export function safeHref(href: string): string {
+  const decoded = decodeHref(href);
   const head = decoded.split(/[/?#]/, 1)[0];
   if (head.includes('&')) return '#';
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(decoded);
   if (!scheme) return href;
   return SAFE_SCHEMES.has(scheme[1].toLowerCase() + ':') ? href : '#';
+}
+
+/**
+ * A safe `href` read from `base`, the address of the folder its note is in. A link to another site,
+ * an absolute path, a query and an anchor stay as they are.
+ */
+function fromFolder(href: string, base: string): string {
+  return /^(?:$|[/\\?#]|[a-z][a-z0-9+.-]*:)/i.test(decodeHref(href)) ? href : `${base}${href}`;
 }
 
 function extensionOf(name: string): string {
@@ -116,6 +113,24 @@ export function isInlineText(name: string, contentType: string, sizeBytes: numbe
   return isMarkdown(name, contentType) || isPlainText(name, contentType);
 }
 
-export function renderMarkdown(source: string): string {
+/** `base` is the address relative links and images start from: the note's own folder, ending in "/". */
+export function renderMarkdown(source: string, base = ''): string {
+  const marked = new Marked({ gfm: true, breaks: false });
+  marked.use({
+    // Raw HTML inside a source file is dropped rather than passed through: a markdown asset is not an
+    // uploaded page, and letting one emit <script> would give it the reach we deliberately took away
+    // from pages by sandboxing them.
+    renderer: {
+      html: () => '',
+    },
+    // A share page is not sandboxed, so a link or image is limited to schemes that cannot run code:
+    // `javascript:` would run on this origin, next to every other share, and `data:` / `vbscript:`
+    // and the rest have no business in a note. Anything else becomes an inert "#".
+    walkTokens(token) {
+      if (token.type === 'link' || token.type === 'image') {
+        token.href = fromFolder(safeHref(token.href), base);
+      }
+    },
+  });
   return marked.parse(source, { async: false }) as string;
 }

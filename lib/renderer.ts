@@ -300,6 +300,7 @@ footer {
 function renderAssetBody(
   asset: ShareAsset,
   assetUrl: string,
+  folderUrl: string,
   inlineText?: string,
   onlyAsset = false,
 ): string {
@@ -307,7 +308,7 @@ function renderAssetBody(
 
   if (inlineText !== undefined) {
     const body = isMarkdown(asset.name, asset.contentType)
-      ? `<div class="asset-prose">${renderMarkdown(inlineText)}</div>`
+      ? `<div class="asset-prose">${renderMarkdown(inlineText, folderUrl)}</div>`
       : `<pre class="asset-code">${escapeHtml(inlineText)}</pre>`;
     return `
       ${body}
@@ -420,13 +421,16 @@ export function renderSharePage(
   const assetCards = meta.assets
     .map((asset) => {
       const assetUrl = `${baseUrl}/${encodeURIComponent(meta.slug)}/${encodeURIComponent(asset.name.toWellFormed())}`;
+      // What a note links to is next to it: `<slug>/<the note's folder>/`.
+      const folders = asset.name.toWellFormed().split('/').slice(0, -1);
+      const folderUrl = [baseUrl, ...[meta.slug, ...folders].map(encodeURIComponent), ''].join('/');
       return `
     <article class="asset-card">
       <div class="asset-header">
         <h2 class="asset-title">${escapeHtml(asset.originalName || asset.name)}</h2>
         <span class="asset-meta">${formatFileSize(asset.sizeBytes)}</span>
       </div>
-      ${renderAssetBody(asset, assetUrl, inlineText[asset.name], meta.assets.length === 1)}
+      ${renderAssetBody(asset, assetUrl, folderUrl, inlineText[asset.name], meta.assets.length === 1)}
     </article>
       `;
     })
