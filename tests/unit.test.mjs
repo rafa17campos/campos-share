@@ -150,6 +150,21 @@ test('injectUploadedHtml injects missing required tags', () => {
   assert.ok(result.includes('<meta property="og:title" content="Uploaded title">'));
 });
 
+test('a page without a <head> gets one after its doctype', () => {
+  const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  for (const [raw, start] of [
+    ['<!DOCTYPE html><html><body>x</body></html>', '<!DOCTYPE html><html lang="es"><head>'],
+    ['\ufeff\n<!-- a --><!doctype html>\n<!-- b -->\n<HTML lang="en" class="c"><body>x', '\ufeff\n<!-- a --><!doctype html>\n<!-- b -->\n<HTML lang="en" class="c"><head>'],
+    ['<!DOCTYPE html>\n<p>x</p>', '<!DOCTYPE html>\n<head>'],
+    ['<p>x</p>', '<head>'],
+  ]) {
+    const result = injectUploadedHtml(raw, meta);
+    assert.ok(result.startsWith(start), result.slice(0, 120));
+    assert.ok(result.includes('<title>T</title>'));
+    assert.equal(result.match(/<head>/g).length, 1);
+  }
+});
+
 test('renderPasswordPrompt renders accessible form with action to slug unlock', () => {
   const html = renderPasswordPrompt('mi-viaje', false);
   assert.ok(html.includes('action="/mi-viaje/unlock"'));

@@ -527,9 +527,10 @@ export function injectUploadedHtml(rawHtml: string, meta: ShareMeta, options: Up
     html = html.replace(/<html\b/i, `<html lang="${escapeHtml(meta.lang || 'en')}"`);
   }
 
-  // Ensure <head>
+  // Ensure <head>. Anything before the doctype makes browsers ignore it, so it goes after it.
   if (!/<head\b/i.test(html)) {
-    html = `<head></head>${html}`;
+    const prologue = html.match(/^(?:\s|<!--[\s\S]*?-->)*(?:<!doctype[^>]*>)?(?:\s|<!--[\s\S]*?-->)*(?:<html\b[^>]*>)?/i)?.[0] ?? '';
+    html = `${prologue}<head></head>${html.slice(prologue.length)}`;
   }
 
   const headInjections: string[] = [];
