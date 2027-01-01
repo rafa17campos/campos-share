@@ -2,8 +2,8 @@
  * lib/oauth/pages.ts
  *
  * The two pages the authorization server shows a person: the login-and-consent form, and an error
- * that could not be sent back to the client because the client or its redirect could not be
- * trusted. Everything user-controlled is escaped; the pages carry no script.
+ * that is not sent back to the client because the client or its redirect could not be trusted, or
+ * because nobody has approved anything for a client that registered itself. Everything user-controlled is escaped; the pages carry no script.
  */
 
 import { escapeHtml } from '../renderer.ts';

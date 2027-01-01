@@ -229,25 +229,31 @@ async function authorizeGet(request: Request): Promise<Response> {
   if (resolved instanceof Response) return resolved;
   const { client, redirectUri } = resolved;
   const state = params.get('state') ?? undefined;
+  // Anyone can register a client with a redirect of their choice, so until somebody has used the login
+  // page only a client the owner configured is sent a browser. The others get the error shown here.
+  const refuse = (error: string, description: string) =>
+    client.source === 'static'
+      ? redirectError(redirectUri, state, error, description)
+      : html(renderErrorPage('Invalid request', `${description} (${error}).`), 400);
 
   if (params.get('response_type') !== 'code') {
-    return redirectError(redirectUri, state, 'unsupported_response_type', 'Only response_type=code is supported');
+    return refuse('unsupported_response_type', 'Only response_type=code is supported');
   }
   const challenge = params.get('code_challenge');
   if (!challenge || !/^[A-Za-z0-9\-_]{43}$/.test(challenge)) {
-    return redirectError(redirectUri, state, 'invalid_request', 'A PKCE code_challenge (S256) is required');
+    return refuse('invalid_request', 'A PKCE code_challenge (S256) is required');
   }
   if ((params.get('code_challenge_method') ?? 'plain') !== 'S256') {
-    return redirectError(redirectUri, state, 'invalid_request', 'code_challenge_method must be S256');
+    return refuse('invalid_request', 'code_challenge_method must be S256');
   }
   const resource = params.get('resource');
   if (resource && resource !== getResourceUrl()) {
-    return redirectError(redirectUri, state, 'invalid_target', `Unknown resource; this server is ${getResourceUrl()}`);
+    return refuse('invalid_target', `Unknown resource; this server is ${getResourceUrl()}`);
   }
   const requestedScopes = (params.get('scope') ?? '').split(/\s+/).filter(Boolean);
   const unknown = requestedScopes.find((s) => !ALL_SCOPES.includes(s));
   if (unknown) {
-    return redirectError(redirectUri, state, 'invalid_scope', `Unknown scope "${unknown}"`);
+    return refuse('invalid_scope', `Unknown scope "${unknown}"`);
   }
   const scope = requestedScopes.length > 0 ? Array.from(new Set(requestedScopes)) : ALL_SCOPES;
 

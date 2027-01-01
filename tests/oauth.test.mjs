@@ -365,20 +365,36 @@ test('authorize validates client, redirect, PKCE, scope and resource before show
   const noRedirect = await handleAuthorize(new Request(authorizeUrl({ ...base, redirect_uri: undefined })));
   assert.equal(noRedirect.status, 400, 'two registered redirects means the request must name one');
 
-  const errorOf = async (params) => {
+  const malformed = [
+    [{ response_type: 'token' }, 'unsupported_response_type'],
+    [{ code_challenge: undefined }, 'invalid_request'],
+    [{ code_challenge_method: 'plain' }, 'invalid_request'],
+    [{ scope: 'files:read admin' }, 'invalid_scope'],
+    [{ resource: 'https://elsewhere.example/mcp' }, 'invalid_target'],
+  ];
+  // A client that registered itself does not get a browser sent to its redirect before the login page.
+  for (const [params, error] of malformed) {
     const res = await handleAuthorize(new Request(authorizeUrl({ ...base, ...params })));
-    assert.equal(res.status, 303);
-    const url = new URL(res.headers.get('location'));
-    assert.equal(url.origin + url.pathname, 'https://host.example/cb');
-    assert.equal(url.searchParams.get('state'), 'st');
-    assert.equal(url.searchParams.get('iss'), BASE);
-    return url.searchParams.get('error');
-  };
-  assert.equal(await errorOf({ response_type: 'token' }), 'unsupported_response_type');
-  assert.equal(await errorOf({ code_challenge: undefined }), 'invalid_request');
-  assert.equal(await errorOf({ code_challenge_method: 'plain' }), 'invalid_request');
-  assert.equal(await errorOf({ scope: 'files:read admin' }), 'invalid_scope');
-  assert.equal(await errorOf({ resource: 'https://elsewhere.example/mcp' }), 'invalid_target');
+    assert.equal(res.status, 400, error);
+    assert.equal(res.headers.get('location'), null);
+    assert.ok((await res.text()).includes(error));
+  }
+
+  // One the owner configured does.
+  process.env.MCP_OAUTH_CLIENTS = JSON.stringify([{ client_id: 'manual', client_secret: 'manual-secret-value', redirect_uris: ['https://host.example/cb'] }]);
+  try {
+    for (const [params, error] of malformed) {
+      const res = await handleAuthorize(new Request(authorizeUrl({ ...base, client_id: 'manual', ...params })));
+      assert.equal(res.status, 303);
+      const url = new URL(res.headers.get('location'));
+      assert.equal(url.origin + url.pathname, 'https://host.example/cb');
+      assert.equal(url.searchParams.get('state'), 'st');
+      assert.equal(url.searchParams.get('iss'), BASE);
+      assert.equal(url.searchParams.get('error'), error);
+    }
+  } finally {
+    delete process.env.MCP_OAUTH_CLIENTS;
+  }
 
   const ok = await handleAuthorize(new Request(authorizeUrl(base)));
   assert.equal(ok.status, 200);
@@ -502,6 +518,10 @@ test('CIMD: an https client_id is fetched, validated and usable without registra
   const tokens = await tokenRequest({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId });
   assert.equal(tokens.status, 200, JSON.stringify(tokens.body));
   assert.equal(fetched.length, 1, 'the document is cached between authorize and token');
+
+  const malformed = await handleAuthorize(new Request(authorizeUrl({ response_type: 'token', client_id: clientId, redirect_uri: 'https://host.example/connector/callback' })));
+  assert.equal(malformed.status, 400, 'nor does this client get a browser sent to it before the login page');
+  assert.equal(malformed.headers.get('location'), null);
 });
 
 test('CIMD: a document preferring private_key_jwt but supporting "none" is accepted as a public client', async () => {
