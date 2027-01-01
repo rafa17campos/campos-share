@@ -10,7 +10,7 @@ process.env.VERCEL_BLOB_RETRIES = '0';
 
 import { AssetConflictError, VercelBlobStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
-import { appendAssets, createShare, removeAsset, sweepOrphans } from '../lib/shares.ts';
+import { appendAssets, createShare, removeAsset, replaceShare, sweepOrphans } from '../lib/shares.ts';
 import { PAGE_DB_ASSET_NAME, listDocuments, writeDocument, deleteDocument } from '../lib/pageDb.ts';
 
 const STORE = 'store123';
@@ -365,6 +365,13 @@ test('a conditional write whose answer got lost is done, not a conflict', async 
   faults.loseNextPutAnswer = true;
   assert.equal((await writeDocument(storage, 'lista', 'items', 'add', undefined, 1)).created, true);
   assert.equal((await listDocuments(storage, 'lista', 'items')).length, 1);
+
+  // The save after one whose answer got lost builds on it: the ETag found then is the record's.
+  const conflicts = fake.counts.conflicts;
+  faults.loseNextPutAnswer = true;
+  const replaced = await replaceShare(storage, 'lista', { title: 'L', lang: 'es', kind: 'uploaded', html: '<p>y</p>', password: 'a new password' });
+  assert.ok(replaced.meta?.passwordHash, JSON.stringify(replaced));
+  assert.equal(fake.counts.conflicts, conflicts);
 
   // One that somebody else won is still a conflict.
   const { etag } = await storage.headAsset('docs', 'a.txt');

@@ -489,6 +489,27 @@ test('a refused replacement says so when something of it may have stayed', async
   assert.ok(await verifyPassword('a new password', now.passwordHash));
 });
 
+test('a replacement refused after its own page was stored leaves the password on it', async () => {
+  const storage = await watchedPage();
+  storage.beforePage = async () => {
+    const { meta, etag } = await storage.readMeta('pagina');
+    await storage.saveMeta('pagina', { ...meta, expiresAt: '2020-01-01T00:00:00.000Z' }, { ifMatch: etag });
+  };
+  const refused = await replaceShare(storage, 'pagina', pageBody('<p>mine</p>', { password: 'a new password' }));
+  assert.deepEqual([refused.status, refused.code], [409, 'partly-replaced']);
+  assert.equal(new TextDecoder().decode(storage.blobs.get('pagina/__page.html').data), '<p>mine</p>');
+  assert.ok(await verifyPassword('a new password', (await storage.getMeta('pagina')).passwordHash));
+});
+
+test('a page that becomes a folder leaves neither its document nor its data', async () => {
+  const storage = new MemoryStorage();
+  await createShare(storage, 'docs', pageBody('<p>x</p>', { database: true }));
+  assert.ok(storage.blobs.has('docs/__page.html') && storage.blobs.has('docs/__db.json'));
+  await storage.putAsset('docs', 'a.txt', 'a', 'text/plain');
+  assert.equal((await replaceShare(storage, 'docs', folderOf('a.txt'))).meta.kind, 'generated');
+  assert.deepEqual([...storage.blobs.keys()].sort(), ['docs/__meta.json', 'docs/a.txt']);
+});
+
 test('a refused replacement that tightened twice goes back to the original password', async () => {
   const storage = await watchedPage({ password: 'the old password', expiresAt: LATER });
   const mine = pageBody('<p>mine</p>', { password: 'a new password', expiresAt: SOON });

@@ -260,10 +260,18 @@ test('a folder that becomes a page keeps what somebody wrote after turning it in
   await createShare(storage, 'ciclo', { title: 't', lang: 'es', kind: 'generated', assets: [{ name: 'a.txt', contentType: 'text/plain' }] });
   const page = (html) => ({ title: 't', lang: 'es', kind: 'uploaded', html, database: true });
   const { headAsset } = storage;
+  // Both blobs are looked up at once, and both lookups find what the other replacement stored.
+  let lookups = 0;
+  let theirs;
   storage.headAsset = async (...args) => {
-    storage.headAsset = headAsset;
-    await replaceShare(storage, 'ciclo', page('<p>theirs</p>'));
-    await writeDocument(storage, 'ciclo', 'c', 'set', 'a', 1);
+    lookups += 1;
+    if (lookups > 2) return headAsset.apply(storage, args);
+    theirs ??= (async () => {
+      await replaceShare(storage, 'ciclo', page('<p>theirs</p>'));
+      await writeDocument(storage, 'ciclo', 'c', 'set', 'a', 1);
+      assert.ok(lookups > 2);
+    })();
+    await theirs;
     return headAsset.apply(storage, args);
   };
   await replaceShare(storage, 'ciclo', page('<p>mine</p>'));
