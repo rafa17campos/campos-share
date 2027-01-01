@@ -211,6 +211,8 @@ export type ShareWriteResult = {
   created: boolean;
   /** For a replaced page, the version of the document just written, from `contentVersion`. */
   pageVersion?: string;
+  /** For a replaced file, the version of the bytes just written, which another write may have replaced since. */
+  fileVersion?: string;
   /** The `rev` the record got in this write. */
   rev?: string;
 };
@@ -648,8 +650,10 @@ export async function replaceAssetContent(
   }
   const sha256 = sha256Hex(data);
   const updatedAt = new Date().toISOString();
-  return mutateShare(storage, slug, async (meta) => {
+  const result = await mutateShare(storage, slug, async (meta) => {
     if (!meta.assets.some((a) => a.name === name)) return noSuchFile(slug, name);
+    // Replaced again since: the record describes the newer bytes, and whoever wrote them says how.
+    if ((await storage.headAsset(slug, name))?.etag !== written.etag) return meta;
     return {
       ...meta,
       assets: meta.assets.map((a) =>
@@ -657,6 +661,7 @@ export async function replaceAssetContent(
       ),
     };
   });
+  return isRejection(result) ? result : { ...result, fileVersion: contentVersion(written.etag) };
 }
 
 export type SyncAssetResult = { meta: ShareMeta; changed: boolean };
@@ -675,11 +680,12 @@ export async function syncAssetFromStorage(
   if (typeof declared === 'object') return declared;
   const refused = options.contentType === undefined ? null : rejectContentType(options.contentType);
   if (refused) return refused;
-  const head = await storage.headAsset(slug, name);
   let changed = false;
   const result = await mutateShare(storage, slug, async (meta) => {
     const stored = meta.assets.find((a) => a.name === name);
     if (!stored) return noSuchFile(slug, name);
+    // Read again on every attempt: a conflict may mean that the file was replaced once more.
+    const head = await storage.headAsset(slug, name);
     if (!head || !head.exists) {
       return { error: `File "${name}" is missing from storage under "${slug}/"`, status: 404 };
     }

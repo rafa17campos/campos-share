@@ -8,7 +8,7 @@ process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 
 import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
 import { hashPassword, verifyPassword } from '../lib/auth.ts';
-import { appendAssets, createShare, issueUploadUrls, removeAsset, replaceAssetContent, replaceShare, sweepOrphans, syncAssetFromStorage } from '../lib/shares.ts';
+import { appendAssets, contentVersion, createShare, issueUploadUrls, removeAsset, replaceAssetContent, replaceShare, sweepOrphans, syncAssetFromStorage } from '../lib/shares.ts';
 import { POST as handleAddAssets } from '../app/api/shares/[slug]/assets/route.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
@@ -654,4 +654,40 @@ test('nothing new is published where a route hides it, and what already was can 
   assert.equal((await okJson(await handleGetOrphans(apiRequest('/api/shares/orphans', 'GET')))).assets.length, 2);
   assert.equal((await handleDeleteOrphans(apiRequest('/api/shares/orphans', 'DELETE'))).status, 204);
   assert.equal(await storage.getMeta('orphans'), null);
+});
+
+/* ------------------------------------------------------------------------------------------ */
+/* Two changes at once                                                                         */
+/* ------------------------------------------------------------------------------------------ */
+
+test('of two replacements of a file at once, the record describes the one that stayed', async () => {
+  const storage = new MemoryStorage();
+  await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+  const { putAsset } = storage;
+  // The second replacement happens whole between the bytes of the first and its record.
+  storage.putAsset = async (...args) => {
+    storage.putAsset = putAsset;
+    const written = await putAsset.apply(storage, args);
+    await replaceAssetContent(storage, 'docs', 'a.txt', 'second', 'text/markdown');
+    return written;
+  };
+  const first = await replaceAssetContent(storage, 'docs', 'a.txt', 'the first one', 'text/csv');
+  const [recorded] = (await storage.getMeta('docs')).assets;
+  const stored = await storage.headAsset('docs', 'a.txt');
+  assert.deepEqual([recorded.etag, recorded.sizeBytes, recorded.contentType], [stored.etag, 6, 'text/markdown']);
+  assert.notEqual(first.fileVersion, contentVersion(stored.etag), 'the first one is told its own version, now stale');
+});
+
+test('a sync that loses the record to another write looks at the file again', async () => {
+  const storage = new MemoryStorage();
+  await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+  await storage.putAsset('docs', 'a.txt', 'uploaded', 'text/plain');
+  const { saveMeta } = storage;
+  storage.saveMeta = async (...args) => {
+    storage.saveMeta = saveMeta;
+    await replaceAssetContent(storage, 'docs', 'a.txt', 'newer', 'text/plain');
+    return saveMeta.apply(storage, args);
+  };
+  const synced = await syncAssetFromStorage(storage, 'docs', 'a.txt');
+  assert.equal(synced.meta.assets[0].etag, (await storage.headAsset('docs', 'a.txt')).etag);
 });

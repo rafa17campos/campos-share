@@ -494,7 +494,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         previous_size_bytes: current.sizeBytes,
         content_type: contentType,
         updated_at: stored?.updatedAt ?? new Date().toISOString(),
-        version: stored?.etag ? contentVersion(stored.etag) : '',
+        version: result.fileVersion ?? '',
       };
       return ok(
         `Updated ${structured.path}: ${formatBytes(current.sizeBytes)} -> ${formatBytes(bytes.length)}, ${contentType}, version ${structured.version}. The URL is unchanged: ${structured.url}`,
@@ -925,15 +925,14 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
 
       const before = await storage.headAsset(prefix, PAGE_ASSET_NAME);
       const result = await replaceShare(storage, prefix, {
-        title: args.title?.trim() || meta.title,
-        description: args.description?.trim() ?? meta.description,
-        lang: args.lang?.trim() || meta.lang,
-        kind: 'uploaded',
+        ...(args.title?.trim() ? { title: args.title.trim() } : {}),
+        ...(args.description !== undefined ? { description: args.description.trim() } : {}),
+        ...(args.lang?.trim() ? { lang: args.lang.trim() } : {}),
         html,
         ...(expiresAt !== undefined ? { expiresAt } : {}),
         ...(password !== undefined ? { password } : {}),
         ...(args.database !== undefined ? { database: args.database } : {}),
-      }, { ifVersion: args.version?.trim() || undefined });
+      }, { asPagePatch: true, ifVersion: args.version?.trim() || undefined });
       if (isRejection(result)) return failRejection(result);
 
       const size = Buffer.byteLength(html, 'utf8');

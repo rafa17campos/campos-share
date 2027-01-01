@@ -18,7 +18,7 @@ import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/s
 import { closeMcpHandlerForTesting, serveMcp } from '../lib/mcp/server.ts';
 import { GET as handleViewShare } from '../app/[slug]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
-import { createShare } from '../lib/shares.ts';
+import { createShare, replaceShare } from '../lib/shares.ts';
 import { verifyPassword } from '../lib/auth.ts';
 import { toolCallLimiter } from '../lib/mcp/ratelimit.ts';
 import { signAccessToken } from '../lib/oauth/tokens.ts';
@@ -1309,4 +1309,34 @@ test('an OAuth token carries exactly the scopes it was granted', async () => {
   assert.equal(update.isError, true);
   assert.match(update.content[0].text, /files:write/);
   await client.close();
+});
+
+test('update_page changes only what it was given, and only a page', async () => {
+  const storage = fresh();
+  const client = await connect(await ownerToken());
+  const page = (title) => ({ title, lang: 'es', kind: 'uploaded', html: '<p>v1</p>' });
+  // `meanwhile` runs after the tool has looked at the page and before it replaces it.
+  const updateDuring = async (args, meanwhile) => {
+    const { headAsset } = storage;
+    storage.headAsset = async (...of) => {
+      storage.headAsset = headAsset;
+      await meanwhile();
+      return headAsset.apply(storage, of);
+    };
+    return client.callTool({ name: 'update_page', arguments: args });
+  };
+
+  await createShare(storage, 'plan', page('Before'));
+  const renamed = await updateDuring({ prefix: 'plan', html: '<p>v2</p>' }, () => replaceShare(storage, 'plan', { ...page('Renamed meanwhile'), description: 'new' }));
+  assert.ok(!renamed.isError, JSON.stringify(renamed));
+  const meta = await storage.getMeta('plan');
+  assert.deepEqual([meta.title, meta.description], ['Renamed meanwhile', 'new']);
+
+  const refused = await updateDuring({ prefix: 'plan', html: '<p>v3</p>' }, async () => {
+    await storage.putAsset('plan', 'a.txt', 'a', 'text/plain');
+    await replaceShare(storage, 'plan', { title: 'Folder', lang: 'es', kind: 'generated', assets: [{ name: 'a.txt', contentType: 'text/plain' }] });
+  });
+  assert.equal(refused.isError, true);
+  assert.equal((await storage.getMeta('plan')).kind, 'generated');
+  assert.ok(storage.blobs.has('plan/a.txt'));
 });
