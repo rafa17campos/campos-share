@@ -167,6 +167,10 @@ export class AssetConflictError extends Error {
   }
 }
 
+/**
+ * A conditional write resolves, whatever its condition says, when the file already has these very
+ * bytes: the store's client retries, so they may well be its own, whose answer got lost.
+ */
 export interface PutAssetOptions {
   /** Write only if the file still carries this ETag; otherwise throw `AssetConflictError`. */
   ifMatch?: string;
@@ -638,14 +642,13 @@ export class MemoryStorage implements StorageProvider {
     contentType: string,
     options: PutAssetOptions = {}
   ): Promise<{ url: string; size: number; etag: string }> {
-    if (options.ifMatch) {
-      const current = this.blobs.get(`${slug}/${filename}`);
-      if (!current || memoryEtag(current.data) !== options.ifMatch) throw new AssetConflictError(slug, filename);
-    }
-    if (options.ifAbsent && this.blobs.has(`${slug}/${filename}`)) {
-      throw new AssetConflictError(slug, filename);
-    }
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
+    const current = this.blobs.get(`${slug}/${filename}`);
+    const refused = options.ifMatch ? !current || memoryEtag(current.data) !== options.ifMatch : options.ifAbsent && current;
+    if (refused) {
+      if (!current || !Buffer.from(bytes).equals(current.data)) throw new AssetConflictError(slug, filename);
+      return { url: `${slug}/${filename}`, size: bytes.length, etag: memoryEtag(bytes) };
+    }
     this.blobs.set(`${slug}/${filename}`, {
       data: bytes,
       contentType,

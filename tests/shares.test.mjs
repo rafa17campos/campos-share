@@ -6,7 +6,7 @@ process.env.SHARE_API_TOKEN = 'secret-test-token-xyz789';
 process.env.SHARE_COOKIE_SECRET = 'cookie-secret-test-abc123';
 process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 
-import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
+import { AssetConflictError, MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
 import { createUnlockCookieValue, hashPassword, unlockBinding, verifyPassword } from '../lib/auth.ts';
 import { appendAssets, contentVersion, createShare, issueUploadUrls, removeAsset, replaceAssetContent, replaceShare, sweepOrphans, syncAssetFromStorage } from '../lib/shares.ts';
 import { POST as handleAddAssets } from '../app/api/shares/[slug]/assets/route.ts';
@@ -713,4 +713,14 @@ test('a sync that loses the record to another write looks at the file again', as
   };
   const synced = await syncAssetFromStorage(storage, 'docs', 'a.txt');
   assert.equal(synced.meta.assets[0].etag, (await storage.headAsset('docs', 'a.txt')).etag);
+});
+
+test('a conditional write of bytes that are already there resolves, one of other bytes does not', async () => {
+  const storage = new MemoryStorage();
+  const { etag } = await storage.putAsset('docs', 'a.txt', 'one', 'text/plain');
+  const now = await storage.putAsset('docs', 'a.txt', 'two', 'text/plain');
+  for (const condition of [{ ifMatch: etag }, { ifAbsent: true }]) {
+    assert.equal((await storage.putAsset('docs', 'a.txt', 'two', 'text/plain', condition)).etag, now.etag);
+    await assert.rejects(storage.putAsset('docs', 'a.txt', 'three', 'text/plain', condition), AssetConflictError);
+  }
 });

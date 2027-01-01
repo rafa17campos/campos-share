@@ -21,9 +21,9 @@ const faults = { loseNextPutAnswer: false, ignoreRange: false };
 /**
  * Enough of Vercel Blob to run VercelBlobStorage against: the API (head, put with ifMatch and
  * allowOverwrite) and the private download host behind its CDN, served by a local HTTP server that
- * every SDK request is redirected to. The CDN behaves as the real one did in production: a download
- * above 1 KB comes back with a weak ETag that is not the blob's, whatever the request asks for, and
- * without a usable Content-Length unless identity was asked for. ETags follow content (MD5, as
+ * every SDK request is redirected to. The CDN behaves as the real one does in production: a download
+ * above 1 KB is compressed unless identity was asked for, and then it has no usable Content-Length and
+ * its ETag is the blob's made weak, which no conditional write accepts. ETags follow content (MD5, as
  * S3-style stores do), so repeated bytes repeat the ETag.
  */
 async function fakeBlob() {
@@ -106,7 +106,7 @@ async function fakeBlob() {
       }
       const big = blob.data.length > 1000;
       const identity = String(req.headers['accept-encoding'] ?? '').includes('identity');
-      const headers = { etag: big ? `W/"cdn-${blob.etag.slice(1, 9)}"` : blob.etag, 'content-type': blob.contentType };
+      const headers = { etag: big && !identity ? `W/${blob.etag}` : blob.etag, 'content-type': blob.contentType };
       const range = !faults.ignoreRange && req.headers.range?.match(/^bytes=(\d*)-(\d*)$/);
       if (range) {
         const total = blob.data.length;
@@ -310,13 +310,16 @@ test('a range of a file comes back as that part of it, and a store that ignores 
   const body = Buffer.from(Array.from({ length: 3000 }, (_, i) => i % 251));
   await storage.putAsset('docs', 'clip.mp4', body, 'video/mp4');
   await storage.saveMeta('docs', { slug: 'docs', title: 'D', lang: 'es', createdAt: new Date().toISOString(), kind: 'generated', assets: [{ name: 'clip.mp4', originalName: 'clip.mp4', contentType: 'video/mp4', sizeBytes: 3000 }] });
-  const ask = async (range) => {
-    const res = await handleStreamAsset(new Request('https://share.example.invalid/docs/clip.mp4', { headers: { range } }), { params: Promise.resolve({ slug: 'docs', filename: ['clip.mp4'] }) });
+  const ask = async (range, headers) => {
+    const res = await handleStreamAsset(new Request('https://share.example.invalid/docs/clip.mp4', { headers: { range, ...headers } }), { params: Promise.resolve({ slug: 'docs', filename: ['clip.mp4'] }) });
     return [res.status, res.headers.get('content-range'), res.headers.get('content-length'), Buffer.from(await res.arrayBuffer())];
   };
   assert.deepEqual(await ask('bytes=1000-1999'), [206, 'bytes 1000-1999/3000', '1000', body.subarray(1000, 2000)]);
   assert.deepEqual(await ask('bytes=-10'), [206, 'bytes 2990-2999/3000', '10', body.subarray(2990)]);
   assert.deepEqual(await ask('bytes=3000-'), [416, 'bytes */3000', null, Buffer.alloc(0)]);
+  const { etag } = await storage.headAsset('docs', 'clip.mp4');
+  assert.deepEqual(await ask('bytes=1000-1999', { 'if-range': etag }), [206, 'bytes 1000-1999/3000', '1000', body.subarray(1000, 2000)]);
+  for (const other of [`W/${etag}`, '"another"']) assert.deepEqual(await ask('bytes=1000-1999', { 'if-range': other }), [200, null, '3000', body], other);
   faults.ignoreRange = true;
   try {
     assert.deepEqual(await ask('bytes=1000-1999'), [200, null, '3000', body]);
