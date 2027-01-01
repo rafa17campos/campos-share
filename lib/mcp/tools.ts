@@ -210,6 +210,11 @@ function checkFilename(filename: string): CallToolResult | null {
   return null;
 }
 
+/** One argument of a shell command, whatever it contains. */
+function shellQuote(text: string): string {
+  return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
 /** A slug derived from a file name plus a short random tail, so two uploads never collide. */
 export function slugFromFilename(filename: string): string {
   const bare = (filename.split('/').pop() ?? filename).replace(/\.[^.]+$/, '');
@@ -578,7 +583,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         filename: args.filename,
         url: assetUrl(slug, args.filename),
         page_url: shareUrl(slug),
-        curl_example: `curl -f -X PUT -H 'Content-Type: ${args.content_type}' --data-binary @'${args.filename}' '${token.uploadUrl}'`,
+        curl_example: `curl -f -X PUT -H ${shellQuote(`Content-Type: ${args.content_type}`)} --data-binary ${shellQuote(`@${args.filename}`)} ${shellQuote(token.uploadUrl)}`,
       };
       return ok(
         `Upload URL ready for ${structured.path} (expires ${structured.expires_at}).\n` +

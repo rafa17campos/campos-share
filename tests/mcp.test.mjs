@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SignJWT } from 'jose';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 
 process.env.SHARE_API_TOKEN = 'secret-test-token-xyz789';
 process.env.SHARE_COOKIE_SECRET = 'cookie-secret-test-abc123';
@@ -1339,4 +1340,15 @@ test('update_page changes only what it was given, and only a page', async () => 
   assert.equal(refused.isError, true);
   assert.equal((await storage.getMeta('plan')).kind, 'generated');
   assert.ok(storage.blobs.has('plan/a.txt'));
+});
+
+test('the curl example passes any name as it is', async () => {
+  fresh();
+  const client = await connect(await ownerToken());
+  const filename = "l'été $(echo x) `y` \"z\".txt";
+  const content_type = `text/plain; a="it's $(echo x)"`;
+  const { structuredContent: out } = await client.callTool({ name: 'create_upload_url', arguments: { prefix: 'docs', filename, content_type, size_bytes: 1 } });
+  // A function in the place of curl prints the arguments the shell gives it.
+  const printed = execFileSync('sh', ['-c', `curl() { printf '%s\\n' "$@"; }; ${out.curl_example}`], { encoding: 'utf8' });
+  assert.deepEqual(printed.split('\n').slice(0, -1), ['-f', '-X', 'PUT', '-H', `Content-Type: ${content_type}`, '--data-binary', `@${filename}`, out.upload_url]);
 });
