@@ -519,18 +519,63 @@ export type UploadedHtmlOptions = {
   pageDb?: { endpoint: string; token: string };
 };
 
+/**
+ * Past the whitespace, the comments, the XML declaration and the doctype found from `from` on, which
+ * is all that can come before <html> and <head> without the parser making them up.
+ */
+function skipToTag(html: string, from: number): number {
+  const skipped = /\s+|<!---?>|<!--[\s\S]*?-->|<[!?][^>]*>/y;
+  let at = from;
+  for (skipped.lastIndex = at; skipped.test(html); skipped.lastIndex = at) at = skipped.lastIndex;
+  return at;
+}
+
+/**
+ * The end of the `name` tag that opens at `at`, or -1 if there is none. Only the quotes around an
+ * attribute's value hide a ">", and those come right after its "=".
+ */
+function tagEnd(html: string, at: number, name: string): number {
+  const open = html.slice(at, at + name.length + 2).toLowerCase();
+  if (!open.startsWith(`<${name}`) || !/[\s/>]$/.test(open)) return -1;
+  let quote = '';
+  let last = '';
+  for (let i = at + name.length + 1; i < html.length; i++) {
+    const c = html[i];
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === '>') {
+      return i + 1;
+    } else if ((c === '"' || c === "'") && last === '=') {
+      quote = c;
+    }
+    if (!/\s/.test(c)) last = c;
+  }
+  return -1;
+}
+
 export function injectUploadedHtml(rawHtml: string, meta: ShareMeta, options: UploadedHtmlOptions = {}): string {
   let html = rawHtml;
 
+  // Where the parser expects <html>: after the doctype, which has to stay first.
+  const htmlAt = skipToTag(html, 0);
+  let afterHtml = tagEnd(html, htmlAt, 'html');
+
   // Ensure <html lang="...">
-  if (!/<html\b[^>]*\blang=/i.test(html)) {
-    html = html.replace(/<html\b/i, `<html lang="${escapeHtml(meta.lang || 'en')}"`);
+  if (afterHtml !== -1) {
+    const nameEnd = htmlAt + '<html'.length;
+    if (!/[\s"'/]lang\s*=/i.test(html.slice(nameEnd, afterHtml).replace(/"[^"]*"|'[^']*'/g, '""'))) {
+      const lang = ` lang="${escapeHtml(meta.lang || 'en')}"`;
+      html = html.slice(0, nameEnd) + lang + html.slice(nameEnd);
+      afterHtml += lang.length;
+    }
   }
 
-  // Ensure <head>. Anything before the doctype makes browsers ignore it, so it goes after it.
-  if (!/<head\b/i.test(html)) {
-    const prologue = html.match(/^(?:\s|<!--[\s\S]*?-->)*(?:<!doctype[^>]*>)?(?:\s|<!--[\s\S]*?-->)*(?:<html\b[^>]*>)?/i)?.[0] ?? '';
-    html = `${prologue}<head></head>${html.slice(prologue.length)}`;
+  // Ensure <head>. One further down is not the head: the parser has already made its own by then.
+  const headAt = skipToTag(html, Math.max(htmlAt, afterHtml));
+  let insideHead = tagEnd(html, headAt, 'head');
+  if (insideHead === -1) {
+    html = `${html.slice(0, headAt)}<head></head>${html.slice(headAt)}`;
+    insideHead = headAt + '<head>'.length;
   }
 
   const headInjections: string[] = [];
@@ -572,7 +617,7 @@ export function injectUploadedHtml(rawHtml: string, meta: ShareMeta, options: Up
   }
 
   if (headInjections.length > 0) {
-    html = html.replace(/<head\b[^>]*>/i, (match) => `${match}\n  ${headInjections.join('\n  ')}`);
+    html = `${html.slice(0, insideHead)}\n  ${headInjections.join('\n  ')}${html.slice(insideHead)}`;
   }
 
   return html;

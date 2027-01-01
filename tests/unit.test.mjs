@@ -165,6 +165,41 @@ test('a page without a <head> gets one after its doctype', () => {
   }
 });
 
+test('what a page needs goes inside its head, whatever its tags carry', () => {
+  const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  for (const [raw, start] of [
+    // A ">" inside a quoted attribute does not end the tag.
+    ['<!DOCTYPE html><html data-a="x>y"><body>x', '<!DOCTYPE html><html lang="es" data-a="x>y"><head>'],
+    [`<html class='[&>p]:m-0' lang=en><head class="a>b"><meta charset=utf-8></head>`, `<html class='[&>p]:m-0' lang=en><head class="a>b">\n`],
+    ['<html data-b = "x>y" ><body>x', '<html lang="es" data-b = "x>y" ><head>'],
+    // Nor does a quote that opens no value hide one.
+    [`<html data-a=it's><body>x`, `<html lang="es" data-a=it's><head>`],
+    // `lang` inside another name or value is not the language.
+    ['<html data-lang="x" title=" lang=y"><body>x', '<html lang="es" data-lang="x" title=" lang=y"><head>'],
+    ['<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">\n<html xmlns="http://www.w3.org/1999/xhtml"><head>x', '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">\n<html lang="es" xmlns="http://www.w3.org/1999/xhtml"><head>\n'],
+    // Neither a comment nor a tag that starts alike is one of them.
+    ['<!-- <html><head> --><!doctype html><header>x</header>', '<!-- <html><head> --><!doctype html><head>'],
+    ['<!--[if lt IE 9]><html class="ie"><![endif]--><!--[if gt IE 8]><!--><html><!--<![endif]--><head>x', '<!--[if lt IE 9]><html class="ie"><![endif]--><!--[if gt IE 8]><!--><html lang="es"><!--<![endif]--><head>\n'],
+    ['<!doctype html><p>a</p><script>"<head>"</script>', '<!doctype html><head>'],
+    ['<html data-a="never closed', '<head>'],
+  ]) {
+    const result = injectUploadedHtml(raw, meta);
+    assert.ok(result.startsWith(start), `${raw}\n${result.slice(0, 260)}`);
+    assert.ok(result.slice(start.length - 1).trimStart().startsWith(start.endsWith('\n') ? '<meta name="robots"' : '>\n  <meta name="robots"'), result.slice(0, 260));
+    assert.equal(result.match(/<title>T<\/title>/g).length, 1);
+  }
+});
+
+test('a page made to be slow to scan is not', () => {
+  const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  const n = 200_000;
+  for (const raw of ['<!--'.repeat(n), '<!---->'.repeat(n), '<html '.repeat(n), `<html ${'a="'.repeat(n)}`, `<html ${`a='"' `.repeat(n)}`, '<html>' + '<head '.repeat(n), ' '.repeat(n) + '<'.repeat(n)]) {
+    const started = performance.now();
+    injectUploadedHtml(raw, meta);
+    assert.ok(performance.now() - started < 1000, raw.slice(0, 12));
+  }
+});
+
 test('renderPasswordPrompt renders accessible form with action to slug unlock', () => {
   const html = renderPasswordPrompt('mi-viaje', false);
   assert.ok(html.includes('action="/mi-viaje/unlock"'));
