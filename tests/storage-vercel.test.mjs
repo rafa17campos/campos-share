@@ -10,7 +10,7 @@ process.env.VERCEL_BLOB_RETRIES = '0';
 
 import { AssetConflictError, VercelBlobStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
-import { appendAssets, createShare } from '../lib/shares.ts';
+import { appendAssets, createShare, sweepOrphans } from '../lib/shares.ts';
 import { PAGE_DB_ASSET_NAME, listDocuments, writeDocument, deleteDocument } from '../lib/pageDb.ts';
 
 const STORE = 'store123';
@@ -47,7 +47,7 @@ async function fakeBlob() {
       if (pathname === null) {
         // A listing, two blobs per page.
         const from = Number(url.searchParams.get('cursor') ?? 0);
-        const all = [...blobs].filter(([name]) => name.startsWith(url.searchParams.get('prefix') ?? '')).map(([name, blob]) => ({ url: `https://${STORE}.private.blob.vercel-storage.com/${name}`, downloadUrl: '', pathname: name, size: blob.data.length, uploadedAt: new Date().toISOString(), etag: blob.etag }));
+        const all = [...blobs].filter(([name]) => name.startsWith(url.searchParams.get('prefix') ?? '')).map(([name, blob]) => ({ url: `https://${STORE}.private.blob.vercel-storage.com/${name}`, downloadUrl: '', pathname: name, size: blob.data.length, uploadedAt: new Date(blob.uploadedAt ?? Date.now()).toISOString(), etag: blob.etag }));
         return json(res, 200, { blobs: all.slice(from, from + 2), hasMore: from + 2 < all.length, cursor: String(from + 2) });
       }
       counts.head++;
@@ -321,4 +321,22 @@ test('a range of a file comes back as that part of it, and a store that ignores 
   } finally {
     faults.ignoreRange = false;
   }
+});
+
+test('the sweep reads ages from the listing and deletes only the file it listed', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  const day = 24 * 60 * 60 * 1000;
+  for (const name of ['old.txt', 'named.txt', 'recent.txt', 'again.txt']) await storage.putAsset('docs', name, name, 'text/plain');
+  for (const name of ['a.txt', 'b.txt', 'c.txt']) await storage.putAsset('nadie', name, name, 'text/plain');
+  await storage.saveMeta('docs', { slug: 'docs', title: 'D', lang: 'es', createdAt: new Date().toISOString(), kind: 'generated', assets: [{ name: 'named.txt', originalName: 'named.txt', contentType: 'text/plain', sizeBytes: 9 }] });
+  for (const [path, blob] of fake.blobs) if (path !== 'docs/recent.txt') blob.uploadedAt = Date.now() - 2 * day;
+  const { listFiles } = storage;
+  storage.listFiles = async () => {
+    const files = await listFiles.call(storage);
+    await storage.putAsset('docs', 'again.txt', 'written since', 'text/plain');
+    return files;
+  };
+  assert.deepEqual(await sweepOrphans(storage, day), { prefixes: ['nadie'], files: ['docs/old.txt'] });
+  assert.deepEqual([...fake.blobs.keys()].sort(), ['docs/__meta.json', 'docs/again.txt', 'docs/named.txt', 'docs/recent.txt']);
 });

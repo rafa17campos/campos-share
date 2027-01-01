@@ -12,6 +12,7 @@
 import {
   AssetConflictError,
   MetaConflictError,
+  isReservedAssetName,
   type AssetHead,
   type PutAssetOptions,
   type ShareAsset,
@@ -721,6 +722,44 @@ export async function removeAsset(
 
 export async function deleteShare(storage: StorageProvider, slug: string): Promise<void> {
   await storage.deleteShare(slug);
+}
+
+export type SweepResult = {
+  /** Prefixes without a record that lost their files. */
+  prefixes: string[];
+  /** Files deleted from shares that exist, as `<slug>/<name>`. */
+  files: string[];
+};
+
+/**
+ * Deletes what was uploaded and never published: everything under a prefix without a record, once
+ * its newest file is older than `olderThanMs`, and the files older than that in a share whose record
+ * does not name them. A share's own blobs (its record, page and database) are never touched.
+ *
+ * The record is read again right before each deletion, and a file is deleted only while it is the
+ * one that was listed, so publishing or overwriting a file while this runs keeps it.
+ */
+export async function sweepOrphans(storage: StorageProvider, olderThanMs: number): Promise<SweepResult> {
+  const cutoff = Date.now() - olderThanMs;
+  const bySlug = Map.groupBy(await storage.listFiles(), (f) => f.slug);
+  const prefixes = new Set<string>();
+  const files: string[] = [];
+  for (const [slug, listed] of bySlug) {
+    const hadRecord = listed.some((f) => f.name === '__meta.json');
+    // An upload still going on keeps the files it brought earlier.
+    if (!hadRecord && listed.some((f) => f.uploadedAt >= cutoff)) continue;
+    for (const file of listed) {
+      if (file.uploadedAt >= cutoff || (hadRecord && isReservedAssetName(file.name))) continue;
+      // A record that cannot be read says nothing about its files, so they stay.
+      const meta = await storage.getMeta(slug).catch(() => undefined);
+      if (meta === undefined || Boolean(meta) !== hadRecord) break;
+      if (meta?.assets.some((a) => a.name === file.name)) continue;
+      if (!(await storage.deleteAssetAt(slug, file.name, file.etag))) continue;
+      if (hadRecord) files.push(`${slug}/${file.name}`);
+      else prefixes.add(slug);
+    }
+  }
+  return { prefixes: [...prefixes], files };
 }
 
 /** Every share, oldest first, so pages and listings are stable between calls. */

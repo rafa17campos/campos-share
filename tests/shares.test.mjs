@@ -8,7 +8,7 @@ process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 
 import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
 import { hashPassword, verifyPassword } from '../lib/auth.ts';
-import { appendAssets, createShare, removeAsset, replaceAssetContent, replaceShare, syncAssetFromStorage } from '../lib/shares.ts';
+import { appendAssets, createShare, removeAsset, replaceAssetContent, replaceShare, sweepOrphans, syncAssetFromStorage } from '../lib/shares.ts';
 import { POST as handleAddAssets } from '../app/api/shares/[slug]/assets/route.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
@@ -535,4 +535,85 @@ test('part of a file is as protected as the whole of it', async () => {
 
   await storage.saveMeta('docs', { ...meta, expiresAt: '2020-01-01T00:00:00.000Z' });
   await same({}, [404, 404, 404]);
+});
+
+/* ------------------------------------------------------------------------------------------ */
+/* Sweeping what was never published                                                           */
+/* ------------------------------------------------------------------------------------------ */
+
+const DAY = 24 * 60 * 60 * 1000;
+const age = (storage, path, ms) => (storage.blobs.get(path).uploadedAt = new Date(Date.now() - ms));
+const put = (storage, path, ms, data = path) => {
+  storage.blobs.set(path, { data: new TextEncoder().encode(data), contentType: 'text/plain', uploadedAt: new Date() });
+  age(storage, path, ms);
+};
+
+test('the sweep takes an upload never published only when all of it is old', async () => {
+  const storage = new MemoryStorage();
+  put(storage, 'abandonada/a.txt', 3 * DAY);
+  put(storage, 'abandonada/sub/b.txt', 2 * DAY);
+  put(storage, 'abandonada/__page.html', 2 * DAY);
+  put(storage, 'en-curso/a.txt', 3 * DAY);
+  put(storage, 'en-curso/b.txt', DAY / 2);
+  assert.deepEqual(await sweepOrphans(storage, DAY), { prefixes: ['abandonada'], files: [] });
+  assert.deepEqual([...storage.blobs.keys()], ['en-curso/a.txt', 'en-curso/b.txt']);
+});
+
+test('the sweep takes from a share only old files that its record does not name', async () => {
+  const storage = new MemoryStorage();
+  await seed(storage, 'docs', [['a.txt', 'a', 'text/plain'], ['sub/b.txt', 'b', 'text/plain']]);
+  for (const path of ['docs/__meta.json', 'docs/a.txt', 'docs/sub/b.txt']) age(storage, path, 9 * DAY);
+  put(storage, 'docs/left.txt', 2 * DAY);
+  put(storage, 'docs/sub/left.txt', 2 * DAY);
+  put(storage, 'docs/recent.txt', DAY / 2);
+  await createShare(storage, 'pagina', pageBody('<p>x</p>', { database: true }));
+  for (const name of ['__meta.json', '__page.html', '__db.json']) age(storage, `pagina/${name}`, 9 * DAY);
+  put(storage, 'pagina/left.txt', 2 * DAY);
+
+  assert.deepEqual(await sweepOrphans(storage, DAY), { prefixes: [], files: ['docs/left.txt', 'docs/sub/left.txt', 'pagina/left.txt'] });
+  assert.deepEqual([...storage.blobs.keys()].sort(), ['docs/__meta.json', 'docs/a.txt', 'docs/recent.txt', 'docs/sub/b.txt', 'pagina/__db.json', 'pagina/__meta.json', 'pagina/__page.html']);
+  assert.deepEqual(await sweepOrphans(storage, DAY), { prefixes: [], files: [] });
+});
+
+test('the sweep keeps what is published or written while it runs', async () => {
+  // `meanwhile` runs once the files are listed.
+  const sweepDuring = async (storage, meanwhile) => {
+    const { listFiles } = storage;
+    storage.listFiles = async () => {
+      const files = await listFiles.call(storage);
+      await meanwhile();
+      return files;
+    };
+    return sweepOrphans(storage, DAY);
+  };
+  const nothing = { prefixes: [], files: [] };
+
+  // The upload is published.
+  let storage = new MemoryStorage();
+  put(storage, 'nueva/a.txt', 2 * DAY);
+  put(storage, 'nueva/b.txt', 2 * DAY);
+  const both = [{ name: 'a.txt', contentType: 'text/plain' }, { name: 'b.txt', contentType: 'text/plain' }];
+  assert.deepEqual(await sweepDuring(storage, () => createShare(storage, 'nueva', { title: 'T', lang: 'es', kind: 'generated', assets: both })), nothing);
+  assert.equal(storage.blobs.size, 3);
+
+  // The file joins its share, or is written again.
+  storage = new MemoryStorage();
+  await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+  put(storage, 'docs/joins.txt', 2 * DAY);
+  put(storage, 'docs/again.txt', 2 * DAY);
+  const swept = await sweepDuring(storage, async () => {
+    await appendAssets(storage, 'docs', [{ name: 'joins.txt', contentType: 'text/plain' }]);
+    await storage.putAsset('docs', 'again.txt', 'other bytes', 'text/plain');
+  });
+  assert.deepEqual(swept, nothing);
+  assert.equal(storage.blobs.size, 4);
+
+  // The record cannot be read, or has just gone: nothing is known about its files.
+  storage = new MemoryStorage();
+  put(storage, 'rota/__meta.json', 2 * DAY, 'not json');
+  put(storage, 'rota/a.txt', 2 * DAY);
+  put(storage, 'ida/__meta.json', 2 * DAY, '{"assets":[]}');
+  put(storage, 'ida/a.txt', 2 * DAY);
+  assert.deepEqual(await sweepDuring(storage, () => storage.blobs.delete('ida/__meta.json')), nothing);
+  assert.ok(storage.blobs.has('rota/a.txt') && storage.blobs.has('ida/a.txt'));
 });

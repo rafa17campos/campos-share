@@ -93,6 +93,15 @@ export interface GetAssetOptions {
   range?: string;
 }
 
+/** A stored file as a listing shows it. */
+export interface StoredFile {
+  slug: string;
+  name: string;
+  /** Epoch ms of its last write. */
+  uploadedAt: number;
+  etag: string;
+}
+
 export interface AssetHead {
   exists: boolean;
   size: number;
@@ -227,13 +236,14 @@ export interface StorageProvider {
   createUploadTokens(slug: string, files: UploadRequestFile[]): Promise<UploadTokensResult>;
   deleteShare(slug: string): Promise<void>;
   deleteBlobs(urls: string[]): Promise<void>;
-  /** Deletes one file only while it still carries `etag`; does nothing once somebody else wrote it. */
-  deleteAssetAt(slug: string, filename: string, etag: string): Promise<void>;
+  /** Deletes one file only while it still carries `etag`; false, and nothing done, once somebody else wrote it. */
+  deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean>;
   /** Every share's record, or only those whose slug starts with `slugPrefix`, filtered before any record is read. */
   listAllShares(slugPrefix?: string): Promise<ShareMeta[]>;
   /** Size in bytes of the file called `filename` in every share that has one, by slug, from a listing alone. */
   sizesOf(filename: string): Promise<Map<string, number>>;
-  listOrphanPrefixes(olderThanMs?: number): Promise<string[]>;
+  /** Every stored file, system blobs included, from a listing alone. */
+  listFiles(): Promise<StoredFile[]>;
 }
 
 /**
@@ -479,11 +489,12 @@ export class VercelBlobStorage implements StorageProvider {
     await del(urls, { token: this.token });
   }
 
-  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<void> {
+  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean> {
     try {
       await del(`${slug}/${filename}`, { token: this.token, ifMatch: etag });
+      return true;
     } catch (err: unknown) {
-      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') return;
+      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') return false;
       throw err;
     }
   }
@@ -571,44 +582,19 @@ export class VercelBlobStorage implements StorageProvider {
     return sizes;
   }
 
-  async listOrphanPrefixes(olderThanMs: number = 24 * 60 * 60 * 1000): Promise<string[]> {
-    const cutoffTime = Date.now() - olderThanMs;
-    const prefixMap = new Map<string, { hasMeta: boolean; oldestUpload: number }>();
+  async listFiles(): Promise<StoredFile[]> {
+    const files: StoredFile[] = [];
     let cursor: string | undefined = undefined;
-
     do {
-      const listResult: ListBlobResult = await list({
-        cursor,
-        limit: 1000,
-        token: this.token,
-      });
-
-      for (const b of listResult.blobs) {
-        const slashIndex = b.pathname.indexOf('/');
-        if (slashIndex === -1) continue;
-        const prefix = b.pathname.slice(0, slashIndex);
-        const uploadedTime = new Date(b.uploadedAt).getTime();
-
-        const current = prefixMap.get(prefix) || { hasMeta: false, oldestUpload: uploadedTime };
-        if (b.pathname === `${prefix}/__meta.json`) {
-          current.hasMeta = true;
-        }
-        if (uploadedTime < current.oldestUpload) {
-          current.oldestUpload = uploadedTime;
-        }
-        prefixMap.set(prefix, current);
+      const page: ListBlobResult = await list({ cursor, limit: 1000, token: this.token });
+      for (const b of page.blobs) {
+        const slash = b.pathname.indexOf('/');
+        if (slash === -1) continue;
+        files.push({ slug: b.pathname.slice(0, slash), name: b.pathname.slice(slash + 1), uploadedAt: new Date(b.uploadedAt).getTime(), etag: b.etag });
       }
-
-      cursor = listResult.hasMore ? listResult.cursor : undefined;
+      cursor = page.hasMore ? page.cursor : undefined;
     } while (cursor);
-
-    const orphans: string[] = [];
-    for (const [prefix, data] of prefixMap.entries()) {
-      if (!data.hasMeta && data.oldestUpload < cutoffTime) {
-        orphans.push(prefix);
-      }
-    }
-    return orphans;
+    return files;
   }
 }
 
@@ -777,9 +763,10 @@ export class MemoryStorage implements StorageProvider {
     }
   }
 
-  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<void> {
+  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean> {
     const current = this.blobs.get(`${slug}/${filename}`);
-    if (current && memoryEtag(current.data) === etag) this.blobs.delete(`${slug}/${filename}`);
+    if (!current || memoryEtag(current.data) !== etag) return false;
+    return this.blobs.delete(`${slug}/${filename}`);
   }
 
   async deleteShare(slug: string): Promise<void> {
@@ -811,33 +798,14 @@ export class MemoryStorage implements StorageProvider {
     return sizes;
   }
 
-  async listOrphanPrefixes(olderThanMs: number = 24 * 60 * 60 * 1000): Promise<string[]> {
-    const cutoffTime = Date.now() - olderThanMs;
-    const prefixMap = new Map<string, { hasMeta: boolean; oldestUpload: number }>();
-
-    for (const [key, entry] of this.blobs.entries()) {
-      const slashIndex = key.indexOf('/');
-      if (slashIndex === -1) continue;
-      const prefix = key.slice(0, slashIndex);
-      const uploadedTime = entry.uploadedAt.getTime();
-
-      const current = prefixMap.get(prefix) || { hasMeta: false, oldestUpload: uploadedTime };
-      if (key === `${prefix}/__meta.json`) {
-        current.hasMeta = true;
-      }
-      if (uploadedTime < current.oldestUpload) {
-        current.oldestUpload = uploadedTime;
-      }
-      prefixMap.set(prefix, current);
+  async listFiles(): Promise<StoredFile[]> {
+    const files: StoredFile[] = [];
+    for (const [pathname, entry] of this.blobs) {
+      const slash = pathname.indexOf('/');
+      if (slash === -1) continue;
+      files.push({ slug: pathname.slice(0, slash), name: pathname.slice(slash + 1), uploadedAt: entry.uploadedAt.getTime(), etag: memoryEtag(entry.data) });
     }
-
-    const orphans: string[] = [];
-    for (const [prefix, data] of prefixMap.entries()) {
-      if (!data.hasMeta && data.oldestUpload < cutoffTime) {
-        orphans.push(prefix);
-      }
-    }
-    return orphans;
+    return files;
   }
 }
 

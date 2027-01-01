@@ -157,7 +157,11 @@ Removes one file and prunes its blob. A generated share must keep at least one f
 `PUT /api/shares/{slug}` stays the way to change title, language, expiry, password or the whole asset set at once; the three routes above are the atomic way to touch one file. All record writes that start from a read use the store's ETag as a precondition and retry on conflict, so an update never builds on a copy another caller has already replaced.
 
 ### 10. `POST /api/shares/orphans`
-Sweeps and deletes `<slug>/` prefixes older than 24 hours that contain uploaded blobs but no `__meta.json`.
+Deletes what was uploaded and never published. Nothing runs it on a schedule.
+* A `<slug>/` prefix without `__meta.json`, once its newest blob is over 24 hours old.
+* In a share that exists, files over 24 hours old that its record does not name. `__meta.json`, `__page.html` and `__db.json` are never touched.
+* The record is read again right before each deletion, and a file written since it was listed is kept.
+* **Response (`200 OK`)**: `{ "sweptPrefixes": ["old-upload"], "count": 1, "sweptFiles": ["hotel-comparison/borrador.pdf"] }`; `count` is the number of prefixes.
 
 ---
 
