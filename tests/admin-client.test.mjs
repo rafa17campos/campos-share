@@ -2,8 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { MIN_PASSWORD_LENGTH as PANEL_MIN_PASSWORD_LENGTH, assetName, contentTypeOf, decodeHtml, slugify } from '../public/admin/files.js';
-import { isValidAssetName } from '../lib/shares.ts';
+import { MIN_PASSWORD_LENGTH as PANEL_MIN_PASSWORD_LENGTH, NO_NEW_FILE as PANEL_NO_NEW_FILE, assetName, contentTypeOf, decodeHtml, slugify } from '../public/admin/files.js';
+import { NO_NEW_FILE, isValidAssetName } from '../lib/shares.ts';
 import { MIN_PASSWORD_LENGTH } from '../lib/shareInput.ts';
 
 globalThis.document ??= { documentElement: {} }; // messages.js sets the page's language when it loads
@@ -46,7 +46,8 @@ test('a page is read in the encoding it was saved in', () => {
   assert.match(decodeHtml(asBuffer(cyrillic)), /Пр$/);
 });
 
-test('the panel asks for the same password length as the service', () => {
+test('the panel follows the rules of the service for passwords and names', () => {
+  assert.equal(PANEL_NO_NEW_FILE, NO_NEW_FILE);
   assert.equal(PANEL_MIN_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH);
   for (const { errors } of Object.values(MESSAGES)) assert.ok(errors['password-short'].includes(String(MIN_PASSWORD_LENGTH)));
 });

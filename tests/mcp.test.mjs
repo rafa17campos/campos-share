@@ -1352,3 +1352,29 @@ test('the curl example passes any name as it is', async () => {
   const printed = execFileSync('sh', ['-c', `curl() { printf '%s\\n' "$@"; }; ${out.curl_example}`], { encoding: 'utf8' });
   assert.deepEqual(printed.split('\n').slice(0, -1), ['-f', '-X', 'PUT', '-H', `Content-Type: ${content_type}`, '--data-binary', `@${filename}`, out.upload_url]);
 });
+
+test('a reserved name is refused before anything is stored, and the tools say which ones are', async () => {
+  const storage = fresh();
+  const client = await connect(await ownerToken());
+  const puts = [];
+  const { putAsset } = storage;
+  storage.putAsset = (...args) => (puts.push(args[0]), putAsset.apply(storage, args));
+  const file = { content: 'x', encoding: 'text' };
+  for (const args of [{ prefix: 'orphans', filename: 'a.txt' }, { prefix: 'docs', filename: 'unlock' }]) {
+    const refused = await client.callTool({ name: 'upload_file', arguments: { ...args, ...file } });
+    assert.equal(refused.isError, true, JSON.stringify(args));
+  }
+  assert.deepEqual(puts, []);
+
+  const all = '"admin", "api", "mcp", "oauth" and "orphans" are reserved';
+  for (const [name, args] of [['upload_file', { prefix: 'admin', filename: 'a.txt', ...file }], ['upload_file', { prefix: 'orphans', filename: 'a.txt', ...file }], ['publish_page', { prefix: 'admin', html: '<p>x</p>', title: 'T' }]]) {
+    const refused = await client.callTool({ name, arguments: args });
+    assert.ok(refused.content[0].text.includes(all), refused.content[0].text);
+  }
+  const { tools } = await client.listTools();
+  assert.ok(tools.find((t) => t.name === 'publish_page').inputSchema.properties.prefix.description.includes(all));
+
+  // A share already called that still takes files.
+  await seedFolder(storage, 'orphans', [['a.txt', 'a', 'text/plain']]);
+  assert.ok(!(await client.callTool({ name: 'upload_file', arguments: { prefix: 'orphans', filename: 'b.txt', ...file } })).isError);
+});

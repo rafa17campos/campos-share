@@ -1,10 +1,12 @@
 // Names, types and sizes of what gets uploaded. The rules are the service's: see SLUG_REGEX,
-// isValidAssetName and MIN_PASSWORD_LENGTH in lib/.
+// isValidAssetName, MIN_PASSWORD_LENGTH and NO_NEW_FILE in lib/.
 
 /** A page travels inside a request body, which the platform cuts at 4.5 MB. */
 export const MAX_PAGE_BYTES = 4 * 1024 * 1024;
 export const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 export const MIN_PASSWORD_LENGTH = 8;
+/** No new file can have this name. */
+export const NO_NEW_FILE = 'unlock';
 
 const TYPES = {
   csv: 'text/csv',
@@ -63,13 +65,13 @@ export function slugify(text) {
     .replace(/^-+|-+$/g, '');
 }
 
-/** The name a file is published under, with a number when `taken` or the service (`NO_NEW_FILE`) has it. */
+/** The name a file is published under, with a number when `taken` or the service itself has it. */
 export function assetName(filename, taken) {
   const extension = slugify(extensionOf(filename));
   const stem = slugify(extension ? filename.slice(0, filename.lastIndexOf('.')) : filename) || 'file';
   const build = (n) => `${stem}${n > 1 ? `-${n}` : ''}${extension ? `.${extension}` : ''}`;
   let n = 1;
-  while (taken.has(build(n)) || build(n) === 'unlock') n += 1;
+  while (taken.has(build(n)) || build(n) === NO_NEW_FILE) n += 1;
   taken.add(build(n));
   return build(n);
 }

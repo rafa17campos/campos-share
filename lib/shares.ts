@@ -66,18 +66,24 @@ export function isValidSlug(slug: unknown): slug is string {
  * Nothing new is published under them. They are still valid names, so what was published before
  * they were reserved can be read, changed and deleted.
  */
-const NO_NEW_SHARE = 'orphans';
-const NO_NEW_FILE = 'unlock';
+const NO_NEW_SHARES = new Set(['orphans']);
+export const NO_NEW_FILE = 'unlock';
 
-function rejectNewFile(files: { name: string }[], existing: ShareAsset[] = []): ShareInputRejection | null {
-  if (!files.some((f) => f.name === NO_NEW_FILE) || existing.some((a) => a.name === NO_NEW_FILE)) return null;
+/** Every reserved slug, as a message says it. */
+export const RESERVED_SLUGS_TEXT = `${new Intl.ListFormat('en-GB').format(
+  [...RESERVED_SLUGS, ...NO_NEW_SHARES].map((slug) => `"${slug}"`)
+)} are reserved`;
+
+/** Why files cannot be added to a slug, or a share published there: `existing` is its record, if it has one. */
+export function rejectReservedName(slug: string, files: { name: string }[], existing: ShareMeta | null): ShareInputRejection | null {
+  if (!existing && NO_NEW_SHARES.has(slug)) return invalidSlugRejection();
+  if (!files.some((f) => f?.name === NO_NEW_FILE) || existing?.assets.some((a) => a.name === NO_NEW_FILE)) return null;
   return { error: `A file cannot be named "${NO_NEW_FILE}": its address is the one that opens a password-protected share`, status: 400 };
 }
 
 export function invalidSlugRejection(): ShareInputRejection {
   return {
-    error:
-      'Invalid slug. Slugs must be lowercase alphanumeric with single hyphens, and "admin", "api", "mcp", "oauth" and "orphans" are reserved.',
+    error: `Invalid slug. Slugs must be lowercase alphanumeric with single hyphens, and ${RESERVED_SLUGS_TEXT}.`,
     status: 400,
     code: 'slug-invalid',
   };
@@ -184,8 +190,7 @@ export async function issueUploadUrls(
   }
 
   const existing = await storage.getMeta(slug);
-  if (!existing && slug === NO_NEW_SHARE) return invalidSlugRejection();
-  const reserved = rejectNewFile(files, existing?.assets);
+  const reserved = rejectReservedName(slug, files, existing);
   if (reserved) return reserved;
   if (existing) {
     if (existing.kind !== 'generated') {
@@ -360,12 +365,11 @@ export async function createShare(
 
   const existing = await storage.getMeta(slug);
   if (existing) return alreadyExists(slug);
-  if (slug === NO_NEW_SHARE) return invalidSlugRejection();
+  const reserved = rejectReservedName(slug, Array.isArray(body.assets) ? (body.assets as { name: string }[]) : [], null);
+  if (reserved) return reserved;
 
   const validated = await validateShareInput(slug, body, storage);
   if (isRejection(validated)) return validated;
-  const reserved = rejectNewFile(validated.assets);
-  if (reserved) return reserved;
 
   const passwordHash = validated.password ? await hashPassword(validated.password) : null;
 
@@ -464,7 +468,7 @@ async function planReplacement(
   const input = asPagePatch ? { title, description, lang, ...body, kind: 'uploaded' } : body;
   const validated = await validateShareInput(slug, input, storage, existing.assets);
   if (isRejection(validated)) return validated;
-  const reserved = rejectNewFile(validated.assets, existing.assets);
+  const reserved = rejectReservedName(slug, validated.assets, existing);
   if (reserved) return reserved;
   if (validated.expiresAt === undefined && hasExpired(existing.expiresAt)) {
     return {
@@ -682,7 +686,7 @@ export async function appendAssets(
         code: 'file-taken',
       };
     }
-    const reserved = rejectNewFile(additions);
+    const reserved = rejectReservedName(slug, additions, meta);
     if (reserved) return reserved;
     const resolved: ShareAsset[] = [];
     for (const f of additions) {

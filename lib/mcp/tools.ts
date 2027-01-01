@@ -27,6 +27,8 @@ import {
   issueUploadUrls,
   listShares,
   PAGE_ASSET_NAME,
+  RESERVED_SLUGS_TEXT,
+  rejectReservedName,
   removeAsset,
   replaceAssetContent,
   replaceShare,
@@ -233,7 +235,7 @@ export function slugFromFilename(filename: string): string {
 async function chooseSlug(storage: StorageProvider, prefix: string | undefined, filename: string) {
   if (prefix !== undefined && prefix !== '') {
     if (!isValidSlug(prefix)) {
-      return fail(`"${prefix}" is not a valid prefix: lowercase letters, digits and single hyphens only ("admin", "api", "mcp", "oauth" and "orphans" are reserved).`);
+      return fail(`"${prefix}" is not a valid prefix: lowercase letters, digits and single hyphens only (${RESERVED_SLUGS_TEXT}).`);
     }
     return prefix;
   }
@@ -368,6 +370,8 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
       if (typeof slug !== 'string') return slug;
 
       const existing = await storage.getMeta(slug);
+      const reserved = rejectReservedName(slug, [{ name: args.filename }], existing);
+      if (reserved) return failRejection(reserved);
       if (existing) {
         if (existing.kind !== 'generated') {
           return fail(
@@ -721,7 +725,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             .string()
             .min(1)
             .max(80)
-            .describe('Name the page is published under, which is also its path on the site: lowercase letters, digits and single hyphens ("admin", "api", "mcp", "oauth" and "orphans" are reserved).'),
+            .describe(`Name the page is published under, which is also its path on the site: lowercase letters, digits and single hyphens (${RESERVED_SLUGS_TEXT}).`),
           html: z.string().describe('The complete HTML document, as UTF-8 text.'),
           title: z.string().min(1).max(200).describe('Title of the page, used for <title> and og:title when the document has none.'),
           description: z
@@ -782,7 +786,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
 
       const prefix = args.prefix.trim().replace(/^\/+|\/+$/g, '');
       if (!isValidSlug(prefix)) {
-        return fail(`"${prefix}" is not a valid page name: lowercase letters, digits and single hyphens only ("admin", "api", "mcp", "oauth" and "orphans" are reserved).`);
+        return fail(`"${prefix}" is not a valid page name: lowercase letters, digits and single hyphens only (${RESERVED_SLUGS_TEXT}).`);
       }
       const html = readHtml(args.html);
       if (typeof html !== 'string') return html;
