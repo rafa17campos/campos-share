@@ -260,10 +260,11 @@ test('a folder that becomes a page keeps what somebody wrote after turning it in
   await createShare(storage, 'ciclo', { title: 't', lang: 'es', kind: 'generated', assets: [{ name: 'a.txt', contentType: 'text/plain' }] });
   const page = (html) => ({ title: 't', lang: 'es', kind: 'uploaded', html, database: true });
   const { headAsset } = storage;
-  // Both blobs are looked up at once, and both lookups find what the other replacement stored.
+  // Both blobs of a page are looked up at once, and both lookups find what the other replacement stored.
   let lookups = 0;
   let theirs;
   storage.headAsset = async (...args) => {
+    if (!args[1].startsWith('__')) return headAsset.apply(storage, args);
     lookups += 1;
     if (lookups > 2) return headAsset.apply(storage, args);
     theirs ??= (async () => {

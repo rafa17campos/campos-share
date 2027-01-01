@@ -501,6 +501,89 @@ test('a replacement refused after its own page was stored leaves the password on
   assert.ok(await verifyPassword('a new password', (await storage.getMeta('pagina')).passwordHash));
 });
 
+/** `meanwhile` happens whole once the record is saved, before what it dropped is deleted. */
+const afterSave = (storage, meanwhile) => interrupt(storage, 'saveMeta', meanwhile, { after: true });
+const stored = (storage, path) => storage.blobs.has(path) && new TextDecoder().decode(storage.blobs.get(path).data);
+
+test('a file dropped from a share is not taken from who publishes its name again', async () => {
+  const removals = {
+    removeAsset: (storage) => removeAsset(storage, 'docs', 'b.txt'),
+    replaceShare: (storage) => replaceShare(storage, 'docs', folderOf('a.txt')),
+  };
+  for (const [how, remove] of Object.entries(removals)) {
+    for (const bytes of ['the same', 'others']) {
+      const storage = new MemoryStorage();
+      await seed(storage, 'docs', [['a.txt', 'a', 'text/plain'], ['b.txt', 'the same', 'text/plain']]);
+      afterSave(storage, async () => {
+        await storage.putAsset('docs', 'b.txt', bytes, 'text/plain');
+        assert.ok('meta' in (await appendAssets(storage, 'docs', [text('b.txt')])));
+      });
+      assert.deepEqual((await remove(storage)).meta?.assets.map((a) => a.name), ['a.txt']);
+      assert.equal((await storage.getMeta('docs')).assets.length, 2);
+      assert.equal(stored(storage, 'docs/b.txt'), bytes, `${how}, ${bytes}`);
+
+      // One uploaded and not recorded yet stays as well, if it is another.
+      if (bytes === 'the same') continue;
+      await storage.putAsset('docs', 'b.txt', 'the same', 'text/plain');
+      afterSave(storage, () => storage.putAsset('docs', 'b.txt', bytes, 'text/plain'));
+      await remove(storage);
+      assert.equal(stored(storage, 'docs/b.txt'), bytes, how);
+    }
+  }
+});
+
+test('a file dropped after losing the record once is deleted as it was the second time', async () => {
+  for (const remove of [(storage) => removeAsset(storage, 'docs', 'b.txt'), (storage) => replaceShare(storage, 'docs', folderOf('a.txt'))]) {
+    const storage = new MemoryStorage();
+    await seed(storage, 'docs', [['a.txt', 'a', 'text/plain'], ['b.txt', 'b', 'text/plain']]);
+    interrupt(storage, 'saveMeta', () => replaceAssetContent(storage, 'docs', 'b.txt', 'newer', 'text/plain'));
+    assert.equal((await remove(storage)).meta?.assets.length, 1);
+    assert.ok(!storage.blobs.has('docs/b.txt'));
+  }
+});
+
+test('what a replacement drops is looked up at once, with the record read once more, and may be gone', async () => {
+  const storage = new MemoryStorage();
+  // The last one was recorded before such names were refused.
+  const names = [...Array.from({ length: 20 }, (_, i) => `${i}.txt`), '__old.txt'];
+  await seed(storage, 'docs', ['a.txt', ...names].map((name) => [name, name, 'text/plain']));
+  storage.blobs.delete('docs/3.txt');
+  const { headAsset, getMeta } = storage;
+  let busy = 0;
+  let most = 0;
+  let heads = 0;
+  let reads = 0;
+  storage.headAsset = async (...args) => {
+    heads += 1;
+    most = Math.max(most, (busy += 1));
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    busy -= 1;
+    return headAsset.apply(storage, args);
+  };
+  storage.getMeta = (...args) => ((reads += 1), getMeta.apply(storage, args));
+  assert.equal((await replaceShare(storage, 'docs', folderOf('a.txt'))).meta?.assets.length, 1);
+  assert.deepEqual([...storage.blobs.keys()].sort(), ['docs/__meta.json', 'docs/a.txt']);
+  assert.deepEqual([heads, most, reads], [names.length + 1, names.length, 1]);
+
+  storage.blobs.set('docs/b.txt', storage.blobs.get('docs/a.txt'));
+  await appendAssets(storage, 'docs', [text('b.txt')]);
+  storage.blobs.delete('docs/b.txt');
+  assert.equal((await removeAsset(storage, 'docs', 'b.txt')).meta?.assets.length, 1);
+});
+
+test('a page that becomes a folder does not take the one that somebody makes of it meanwhile', async () => {
+  for (const html of ['<p>x</p>', '<p>newer</p>']) {
+    const storage = new MemoryStorage();
+    await createShare(storage, 'docs', pageBody('<p>x</p>', { database: true }));
+    await storage.putAsset('docs', 'a.txt', 'a', 'text/plain');
+    afterSave(storage, async () => assert.ok('meta' in (await replaceShare(storage, 'docs', pageBody(html, { database: true })))));
+    assert.equal((await replaceShare(storage, 'docs', folderOf('a.txt'))).meta?.kind, 'generated');
+    assert.equal((await storage.getMeta('docs')).kind, 'uploaded');
+    assert.equal(stored(storage, 'docs/__page.html'), html);
+    assert.ok(storage.blobs.has('docs/__db.json'));
+  }
+});
+
 test('a page that becomes a folder leaves neither its document nor its data', async () => {
   const storage = new MemoryStorage();
   await createShare(storage, 'docs', pageBody('<p>x</p>', { database: true }));

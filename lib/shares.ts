@@ -13,7 +13,6 @@ import {
   AssetConflictError,
   MetaConflictError,
   isReservedAssetName,
-  type AssetHead,
   type MetaRead,
   type ShareAsset,
   type ShareMeta,
@@ -300,6 +299,30 @@ async function mutateShare(
   }
 }
 
+type FoundBlob = { name: string; etag: string };
+
+/** Which of these are stored, and as what, so that `dropBlobs` deletes nothing stored since. */
+async function findBlobs(storage: StorageProvider, slug: string, names: string[]): Promise<FoundBlob[]> {
+  const heads = await Promise.all(names.map((name) => storage.headAsset(slug, name)));
+  return heads.flatMap((head, i) => (head ? [{ name: names[i], etag: head.etag }] : []));
+}
+
+async function dropBlobs(storage: StorageProvider, slug: string, found: FoundBlob[]): Promise<void> {
+  await Promise.all(found.map(({ name, etag }) => storage.deleteAssetAt(slug, name, etag)));
+}
+
+/**
+ * Deletes what a record just saved no longer names, as it was found before saving it. Somebody may have
+ * published the same names since: other bytes have another ETag, and for the same ones the record,
+ * read again, says so. One who is about to save it between that and the deletion still loses them.
+ */
+async function pruneBlobs(storage: StorageProvider, slug: string, found: FoundBlob[]): Promise<void> {
+  if (found.length === 0) return;
+  const now = await storage.getMeta(slug);
+  const named = (name: string) => now?.assets.some((a) => a.name === name) || (now?.kind === 'uploaded' && PAGE_BLOBS.includes(name));
+  await dropBlobs(storage, slug, found.filter(({ name }) => !named(name)));
+}
+
 /** The blobs that belong to a page and to nothing else. */
 const PAGE_BLOBS = [PAGE_ASSET_NAME, PAGE_DB_ASSET_NAME];
 
@@ -309,12 +332,8 @@ const PAGE_BLOBS = [PAGE_ASSET_NAME, PAGE_DB_ASSET_NAME];
  * behind. They are looked up before the caller makes sure that the share is not a page, so what is
  * deleted afterwards is never the work of a page that came since.
  */
-function findPageLeftovers(storage: StorageProvider, slug: string): Promise<(AssetHead | null)[]> {
-  return Promise.all(PAGE_BLOBS.map((name) => storage.headAsset(slug, name)));
-}
-
-async function dropPageLeftovers(storage: StorageProvider, slug: string, found: (AssetHead | null)[]): Promise<void> {
-  await Promise.all(found.map((head, i) => head && storage.deleteAssetAt(slug, PAGE_BLOBS[i], head.etag)));
+function findPageLeftovers(storage: StorageProvider, slug: string): Promise<FoundBlob[]> {
+  return findBlobs(storage, slug, PAGE_BLOBS);
 }
 
 function alreadyExists(slug: string): ShareInputRejection {
@@ -414,7 +433,7 @@ export async function createShare(
     };
     let stored: boolean;
     try {
-      await dropPageLeftovers(storage, slug, leftovers);
+      await dropBlobs(storage, slug, leftovers);
       stored = await storeFirstPage(storage, slug, validated.html, rev);
       if (stored) await restoreFirstPage(storage, slug, validated.html, rev);
     } catch (err) {
@@ -427,7 +446,7 @@ export async function createShare(
     }
   } else {
     // A folder serves neither, so it does not fail for them: the sweep has another go.
-    await dropPageLeftovers(storage, slug, leftovers).catch(() => undefined);
+    await dropBlobs(storage, slug, leftovers).catch(() => undefined);
   }
   if (meta.database) await ensurePageDb(storage, slug);
   return { meta, created: true };
@@ -627,6 +646,12 @@ async function tryToReplace(
   if (isRejection(plan)) return plan;
   const { next, html } = plan;
 
+  const keep = new Set(next.assets.map((a) => a.name));
+  const obsolete = existing.assets.filter((a) => !keep.has(a.name)).map((a) => a.name);
+  // A folder has no page and no database: both go with the page they belonged to.
+  if (existing.kind === 'uploaded' && next.kind !== 'uploaded') obsolete.push(...PAGE_BLOBS);
+  const dropped = await findBlobs(storage, slug, obsolete);
+
   if (html !== null) {
     let ifMatch: string | undefined;
     if (ifVersion !== undefined) {
@@ -641,7 +666,7 @@ async function tryToReplace(
       const leftovers = await findPageLeftovers(storage, slug);
       const now = await storage.getMeta(slug);
       if (!now || now.rev !== current.meta.rev) throw new MetaConflictError(slug);
-      await dropPageLeftovers(storage, slug, leftovers);
+      await dropBlobs(storage, slug, leftovers);
     }
     try {
       progress.page = (await storage.putAsset(slug, PAGE_ASSET_NAME, html, 'text/html; charset=utf-8', { ifMatch })).etag;
@@ -653,12 +678,7 @@ async function tryToReplace(
     if (opens && (await storage.headAsset(slug, PAGE_ASSET_NAME))?.etag !== progress.page) throw new MetaConflictError(slug);
   }
   const { rev } = await storage.saveMeta(slug, next, { ifMatch: current.etag });
-
-  const keep = new Set(next.assets.map((a) => a.name));
-  const obsolete = existing.assets.filter((a) => !keep.has(a.name)).map((a) => a.name);
-  // A folder has no page and no database: both go with the page they belonged to.
-  if (existing.kind === 'uploaded' && next.kind !== 'uploaded') obsolete.push(...PAGE_BLOBS);
-  if (obsolete.length > 0) await storage.deleteBlobs(obsolete.map((name) => `${slug}/${name}`));
+  await pruneBlobs(storage, slug, dropped);
   if (html !== null && existing.kind !== 'uploaded') await restoreFirstPage(storage, slug, html, rev);
   if (next.database && !existing.database) await ensurePageDb(storage, slug);
   return { meta: next, created: false, ...(html !== null ? { pageVersion: contentVersion(progress.page as string) } : {}) };
@@ -842,12 +862,15 @@ export async function removeAsset(
   name: string,
   options: { keepShare?: boolean } = {}
 ): Promise<RemoveAssetResult | ShareInputRejection> {
+  let dropped: FoundBlob[] = [];
   const result = await mutateShare(storage, slug, async (meta) => {
     if (meta.kind !== 'generated') return notAFolder(slug);
     if (!meta.assets.some((a) => a.name === name)) return noSuchFile(slug, name);
     if (options.keepShare && meta.assets.length === 1) {
       return { error: `"${name}" is the only file of "${slug}"; delete the share instead`, status: 409, code: 'last-file' };
     }
+    // Found anew on every attempt: a conflict may mean that the file was replaced.
+    dropped = await findBlobs(storage, slug, [name]);
     return { ...meta, assets: meta.assets.filter((a) => a.name !== name) };
   });
   if (isRejection(result)) return result;
@@ -855,7 +878,7 @@ export async function removeAsset(
     await storage.deleteShare(slug);
     return { meta: null, shareDeleted: true };
   }
-  await storage.deleteBlobs([`${slug}/${name}`]);
+  await pruneBlobs(storage, slug, dropped);
   return { meta: result.meta, shareDeleted: false };
 }
 

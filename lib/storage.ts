@@ -250,7 +250,6 @@ export interface StorageProvider {
   headAsset(slug: string, filename: string): Promise<AssetHead | null>;
   createUploadTokens(slug: string, files: UploadRequestFile[]): Promise<UploadTokensResult>;
   deleteShare(slug: string): Promise<void>;
-  deleteBlobs(urls: string[]): Promise<void>;
   /** Deletes one file only while it still carries `etag`; false, and nothing done, once somebody else wrote or deleted it. */
   deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean>;
   /** Every share's record, or only those whose slug starts with `slugPrefix`, filtered before any record is read. */
@@ -489,11 +488,6 @@ export class VercelBlobStorage implements StorageProvider {
     }
 
     return { slug, prefix, tokens, validUntil };
-  }
-
-  async deleteBlobs(urls: string[]): Promise<void> {
-    if (urls.length === 0) return;
-    await del(urls, { token: this.token });
   }
 
   async deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean> {
@@ -759,16 +753,6 @@ export class MemoryStorage implements StorageProvider {
     }
 
     return { slug, prefix, tokens, validUntil };
-  }
-
-  async deleteBlobs(urls: string[]): Promise<void> {
-    for (const url of urls) {
-      for (const [key] of this.blobs.entries()) {
-        if (key === url || url.endsWith(`/${key}`)) {
-          this.blobs.delete(key);
-        }
-      }
-    }
   }
 
   async deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean> {

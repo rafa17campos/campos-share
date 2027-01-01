@@ -514,6 +514,34 @@ test('a file left unpublished long ago is not in the way of a new one', async ()
   }
 });
 
+test('upload_file publishes again a name whose old file is still being deleted', async () => {
+  const removals = [
+    (storage) => removeAsset(storage, 'docs', 'b.txt'),
+    (storage) => replaceShare(storage, 'docs', { title: 'D', lang: 'es', kind: 'generated', assets: [{ name: 'a.txt', contentType: 'text/plain' }] }),
+  ];
+  for (const remove of removals) {
+    for (const content of ['the same', 'others']) {
+      const storage = fresh();
+      for (const [name, bytes] of [['a.txt', 'a'], ['b.txt', 'the same']]) await storage.putAsset('docs', name, bytes, 'text/plain');
+      await createShare(storage, 'docs', { title: 'D', lang: 'es', kind: 'generated', assets: ['a.txt', 'b.txt'].map((name) => ({ name, contentType: 'text/plain' })) });
+      storage.blobs.get('docs/b.txt').uploadedAt = new Date(Date.now() - 48 * 60 * 60 * 1000);
+      const client = await connect(STATIC_TOKEN);
+      const { saveMeta } = storage;
+      storage.saveMeta = async (...args) => {
+        storage.saveMeta = saveMeta;
+        const saved = await saveMeta.apply(storage, args);
+        const uploaded = await client.callTool({ name: 'upload_file', arguments: { prefix: 'docs', filename: 'b.txt', content, encoding: 'text' } });
+        assert.ok(!uploaded.isError, uploaded.content[0].text);
+        return saved;
+      };
+      await remove(storage);
+      await client.close();
+      assert.equal((await storage.getMeta('docs')).assets.length, 2);
+      assert.equal(new TextDecoder().decode(storage.blobs.get('docs/b.txt')?.data), content);
+    }
+  }
+});
+
 test('an upload with an unusable content type stores nothing', async () => {
   const storage = fresh();
   const { putAsset } = storage;

@@ -454,7 +454,7 @@ test('a publication never ends up serving the page of an older one, nor none', a
   assert.deepEqual(await stateOf(storage), ['reemplazo', '<p>reemplazo</p>']);
 
   // A deletion still going on takes away the leftover page this one was going to write over.
-  storage = around('nueva', (s) => s.deleteBlobs(['pagina/__page.html']));
+  storage = around('nueva', (s) => s.blobs.delete('pagina/__page.html'));
   await storage.putAsset('pagina', '__page.html', 'resto', 'text/html');
   assert.ok((await createShare(storage, 'pagina', page('nueva'))).created);
   assert.deepEqual(await stateOf(storage), ['nueva', '<p>nueva</p>']);
