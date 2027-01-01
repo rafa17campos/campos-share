@@ -416,6 +416,16 @@ test('the login page names the host the access goes to, whatever the client call
   assert.match(destination(await (await pageFor('http://localhost:8123/cb')).text()), /an application on this device .*localhost:8123/);
 });
 
+test('the login page says all that each scope allows', async () => {
+  const { body: client } = await register({ redirect_uris: ['https://host.example/cb'] });
+  const pageFor = async (scope) => (await obtainCode({ clientId: client.client_id, redirectUri: 'https://host.example/cb', scope })).html;
+  const read = await pageFor('files:read');
+  for (const said of [/Read every file and page/, /password/, /expired/, /data/]) assert.match(read, said);
+  assert.doesNotMatch(read, /<li>(Publish|Delete)/);
+  for (const said of [/replace/, /remove their passwords/, /change the data/]) assert.match(await pageFor('files:write'), said);
+  assert.match(await pageFor('files:delete'), /Delete files, folders, pages and the data/);
+});
+
 test('a confidential client must authenticate at the token endpoint, by header or body', async () => {
   const { body: client } = await register({ redirect_uris: ['https://host.example/cb'], token_endpoint_auth_method: 'client_secret_basic' });
   const { verifier, code } = await obtainCode({ clientId: client.client_id, redirectUri: 'https://host.example/cb' });
