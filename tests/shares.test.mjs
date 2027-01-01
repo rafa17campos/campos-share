@@ -627,7 +627,7 @@ test('a replacement that protects the page holds against one that opens it meanw
 });
 
 test('a visit under way while a page gets a password does not receive the new page', async () => {
-  const visit = () => handleViewShare(new Request('https://share.example.invalid/pagina'), { params: Promise.resolve({ slug: 'pagina' }) });
+  const visit = (headers) => handleViewShare(new Request('https://share.example.invalid/pagina', { headers }), { params: Promise.resolve({ slug: 'pagina' }) });
   const storage = await watchedPage();
   setStorageForTesting(storage);
   let reads = 0;
@@ -641,10 +641,15 @@ test('a visit under way while a page gets a password does not receive the new pa
   assert.doesNotMatch(during, /private/);
   assert.match(during, /type="password"/);
 
-  // A protected page is read as before.
+  // Nor does one who knows the password the page had until then.
+  const cookie = `share_unlock_pagina=${encodeURIComponent(createUnlockCookieValue('pagina', unlockBinding(await storage.getMeta('pagina'))))}`;
   reads = 0;
-  await visit();
-  assert.equal(reads, 1);
+  assert.match(await (await visit({ cookie })).text(), /<p>private<\/p>/);
+  assert.equal(reads, 2);
+  interrupt(storage, 'getAsset', () => replaceShare(storage, 'pagina', pageBody('<p>for others</p>', { password: 'another password' })));
+  const unlocked = await (await visit({ cookie })).text();
+  assert.doesNotMatch(unlocked, /for others/);
+  assert.match(unlocked, /type="password"/);
 
   // One that never stops changing is not served on a guess.
   await replaceShare(storage, 'pagina', pageBody('<p>open</p>', { password: null }));
