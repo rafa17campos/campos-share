@@ -15,7 +15,7 @@ This document serves as the operational contract for any AI coding agent reading
 The filesystem under `public/` is reserved strictly for application-level static assets (such as `robots.txt` and icons). It is no longer the share store.
 
 ### Publishing Flow for Agents / Callers:
-1. **Choose a slug**: Lowercase alphanumeric characters and single hyphens (`^[a-z0-9]+(-[a-z0-9]+)*$`). `admin`, `api`, `mcp` and `oauth` are reserved for application routes.
+1. **Choose a slug**: Lowercase alphanumeric characters and single hyphens (`^[a-z0-9]+(-[a-z0-9]+)*$`). `admin`, `api`, `mcp`, `oauth` and `orphans` are reserved for application routes.
 2. **For binary assets (`kind: "generated"`)**:
    - Request presigned upload URLs:
      `POST /api/uploads` with `{ "slug": "<slug>", "files": [ { "name": "...", "contentType": "...", "sizeBytes": 123 } ] }`
@@ -36,7 +36,7 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
 * **Every tool carries annotations** (`readOnlyHint`, `destructiveHint`, `idempotentHint`) and an `outputSchema`, and returns both text `content` and `structuredContent`. The one exception is `read_file`: its result is a file, not data, and a host that sees `structuredContent` reads only that (ChatGPT) while others read only the text, so it returns text alone (a `key: value` header block, then the content) rather than the file twice. `upload_file` never overwrites; replacing content is `update_file` (or `create_upload_url` with `overwrite`), marked destructive so hosts ask before running it. `read_file` is how a client sees what it is about to replace, and the `version` it returns makes `update_page`/`update_file` conditional (`ifVersion` in `lib/shares.ts`, `ifMatch` on the blob).
 * **A page is not a folder**: `kind: "uploaded"` stores its HTML at `<slug>/__page.html`, a reserved name no file operation can reach, so the file tools refuse a page and every such refusal names `publish_page` or `update_page` instead. Those two go through `createShare`/`replaceShare` like everything else; never write `__page.html` from a tool.
 * **The authorization server keeps no state**: client ids, codes and tokens are signed with `MCP_OAUTH_SECRET` (`lib/oauth/`). Adding a store for them reopens the no-database decision. The only login is the passphrase whose scrypt hash is `MCP_LOGIN_PASSPHRASE_HASH`.
-* **Static routes shadow slugs**: `app/admin`, `app/mcp`, `app/oauth` and `app/.well-known` win over `app/[slug]`, which is why those slugs are reserved in `lib/shares.ts`.
+* **Static routes shadow slugs**: `app/admin`, `app/mcp`, `app/oauth` and `app/.well-known` win over `app/[slug]`, which is why those slugs are reserved in `lib/shares.ts`. `app/api/shares/orphans` and `app/[slug]/unlock` hide a slug and a file name in the same way; those two are refused only for new items, so what already has them can still be read and deleted.
 
 ### The owner's panel
 `/admin` is the same share operations for a person with a passkey (see README, "Owner's panel"). Rules for anyone touching it:

@@ -19,6 +19,7 @@ test('names given to uploaded files are ones the service accepts, and never repe
   assert.deepEqual(names.slice(0, 3), ['foto-2.jpg', 'foto-3.jpg', 'ano-nuevo.txt']);
   assert.equal(new Set(names).size, names.length);
   for (const name of names) assert.ok(isValidAssetName(name), name);
+  assert.deepEqual(['unlock', 'Unlock', 'unlock.txt'].map((n) => assetName(n, taken)), ['unlock-2', 'unlock-3', 'unlock.txt']);
   assert.equal(slugify('  ¡Ñandú & Cía! '), 'nandu-cia');
 });
 

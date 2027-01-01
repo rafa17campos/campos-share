@@ -8,10 +8,11 @@ process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 
 import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
 import { hashPassword, verifyPassword } from '../lib/auth.ts';
-import { appendAssets, createShare, removeAsset, replaceAssetContent, replaceShare, sweepOrphans, syncAssetFromStorage } from '../lib/shares.ts';
+import { appendAssets, createShare, issueUploadUrls, removeAsset, replaceAssetContent, replaceShare, sweepOrphans, syncAssetFromStorage } from '../lib/shares.ts';
 import { POST as handleAddAssets } from '../app/api/shares/[slug]/assets/route.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
+import { GET as handleGetOrphans, DELETE as handleDeleteOrphans } from '../app/api/shares/orphans/route.ts';
 import { PUT as handleSyncAsset, DELETE as handleRemoveAsset } from '../app/api/shares/[slug]/assets/[...name]/route.ts';
 
 const TOKEN = process.env.SHARE_API_TOKEN;
@@ -617,4 +618,40 @@ test('the sweep keeps what is published or written while it runs', async () => {
   put(storage, 'ida/a.txt', 2 * DAY);
   assert.deepEqual(await sweepDuring(storage, () => storage.blobs.delete('ida/__meta.json')), nothing);
   assert.ok(storage.blobs.has('rota/a.txt') && storage.blobs.has('ida/a.txt'));
+});
+
+/* ------------------------------------------------------------------------------------------ */
+/* Names that routes hide                                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+test('nothing new is published where a route hides it, and what already was can be managed', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  const upload = (name, extra) => ({ name, contentType: 'text/plain', sizeBytes: 1, ...extra });
+  const folder = (...names) => ({ title: 'T', lang: 'es', kind: 'generated', assets: names.map((name) => upload(name)) });
+  for (const path of ['nueva/unlock', 'nueva/unlock.txt', 'nueva/sub/unlock']) put(storage, path, 0);
+
+  // New ones are refused, whichever way they come.
+  assert.equal((await issueUploadUrls(storage, 'orphans', [upload('a.txt')])).code, 'slug-invalid');
+  assert.equal((await createShare(storage, 'orphans', pageBody('<p>x</p>'))).code, 'slug-invalid');
+  assert.match((await issueUploadUrls(storage, 'nueva', [upload('unlock')])).error, /cannot be named/);
+  assert.match((await createShare(storage, 'nueva', folder('unlock'))).error, /cannot be named/);
+  assert.ok((await createShare(storage, 'nueva', folder('unlock.txt', 'sub/unlock'))).created);
+  assert.match((await appendAssets(storage, 'nueva', [upload('unlock')])).error, /cannot be named/);
+  assert.match((await replaceShare(storage, 'nueva', folder('unlock.txt', 'unlock'))).error, /cannot be named/);
+
+  // A file already called that can be kept, overwritten and removed.
+  await seed(storage, 'vieja', [['unlock', 'x', 'text/plain'], ['a.txt', 'a', 'text/plain']]);
+  assert.ok('tokens' in (await issueUploadUrls(storage, 'vieja', [upload('unlock', { overwrite: true })])));
+  assert.equal((await replaceShare(storage, 'vieja', folder('unlock', 'a.txt'))).meta.assets.length, 2);
+  assert.equal((await removeAsset(storage, 'vieja', 'unlock')).meta.assets.length, 1);
+
+  // So can a share already called "orphans", through the API too.
+  await seed(storage, 'orphans', [['a.txt', 'a', 'text/plain']]);
+  put(storage, 'orphans/b.txt', 0);
+  assert.equal((await appendAssets(storage, 'orphans', [upload('b.txt')])).meta.assets.length, 2);
+  assert.equal((await handleGetOrphans(apiRequest('/api/shares/orphans', 'GET', undefined, null))).status, 401);
+  assert.equal((await okJson(await handleGetOrphans(apiRequest('/api/shares/orphans', 'GET')))).assets.length, 2);
+  assert.equal((await handleDeleteOrphans(apiRequest('/api/shares/orphans', 'DELETE'))).status, 204);
+  assert.equal(await storage.getMeta('orphans'), null);
 });

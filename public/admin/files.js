@@ -63,13 +63,13 @@ export function slugify(text) {
     .replace(/^-+|-+$/g, '');
 }
 
-/** The name a file is published under, with a number when `taken` already has it. */
+/** The name a file is published under, with a number when `taken` or the service (`NO_NEW_FILE`) has it. */
 export function assetName(filename, taken) {
   const extension = slugify(extensionOf(filename));
   const stem = slugify(extension ? filename.slice(0, filename.lastIndexOf('.')) : filename) || 'file';
   const build = (n) => `${stem}${n > 1 ? `-${n}` : ''}${extension ? `.${extension}` : ''}`;
   let n = 1;
-  while (taken.has(build(n))) n += 1;
+  while (taken.has(build(n)) || build(n) === 'unlock') n += 1;
   taken.add(build(n));
   return build(n);
 }
