@@ -7,9 +7,11 @@ process.env.SHARE_COOKIE_SECRET = 'cookie-secret-test-abc123';
 process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 
 import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
-import { verifyPassword } from '../lib/auth.ts';
+import { hashPassword, verifyPassword } from '../lib/auth.ts';
 import { appendAssets, createShare, removeAsset, replaceAssetContent, replaceShare, syncAssetFromStorage } from '../lib/shares.ts';
 import { POST as handleAddAssets } from '../app/api/shares/[slug]/assets/route.ts';
+import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
+import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
 import { PUT as handleSyncAsset, DELETE as handleRemoveAsset } from '../app/api/shares/[slug]/assets/[...name]/route.ts';
 
 const TOKEN = process.env.SHARE_API_TOKEN;
@@ -456,4 +458,81 @@ test('a page that could not be stored is left with the stricter protection', asy
   };
   await assert.rejects(replaceShare(storage, 'pagina', pageBody('<p>new</p>', { password: 'a new password' })), /store down/);
   assert.ok(await verifyPassword('a new password', (await storage.getMeta('pagina')).passwordHash));
+});
+
+/* ------------------------------------------------------------------------------------------ */
+/* Reading part of a file                                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+const fileRequest = (path, headers, method = 'GET') => {
+  const [slug, ...filename] = path.split('/');
+  return handleStreamAsset(new Request(`https://share.example.invalid/${path}`, { method, headers }), { params: Promise.resolve({ slug, filename }) });
+};
+
+test('a file can be read by ranges', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  await seed(storage, 'docs', [['clip.mp4', '0123456789', 'video/mp4']]);
+  const ask = async (headers) => {
+    const res = await fileRequest('docs/clip.mp4', headers);
+    return [res.status, res.headers.get('content-range'), await res.text()];
+  };
+  const whole = await fileRequest('docs/clip.mp4', {});
+  assert.equal(whole.headers.get('accept-ranges'), 'bytes');
+  const etag = whole.headers.get('etag');
+
+  assert.deepEqual(await ask({ range: 'bytes=2-4' }), [206, 'bytes 2-4/10', '234']);
+  assert.deepEqual(await ask({ range: 'bytes=7-' }), [206, 'bytes 7-9/10', '789']);
+  assert.deepEqual(await ask({ range: 'bytes=7-99' }), [206, 'bytes 7-9/10', '789']);
+  assert.deepEqual(await ask({ range: 'bytes=-3' }), [206, 'bytes 7-9/10', '789']);
+  assert.deepEqual(await ask({ range: 'bytes=10-' }), [416, 'bytes */10', '']);
+  // Several ranges, a backwards one and other units get the whole file.
+  for (const range of ['bytes=0-1,4-5', 'bytes=4-2', 'bytes=-', 'items=0-1']) {
+    assert.deepEqual(await ask({ range }), [200, null, '0123456789'], range);
+  }
+  // If-Range: the part only of the very file the caller has the rest of.
+  assert.deepEqual(await ask({ range: 'bytes=2-4', 'if-range': etag }), [206, 'bytes 2-4/10', '234']);
+  for (const other of ['"another"', `W/${etag}`, 'Wed, 21 Oct 2026 07:28:00 GMT']) {
+    assert.deepEqual(await ask({ range: 'bytes=2-4', 'if-range': other }), [200, null, '0123456789'], other);
+    assert.deepEqual(await ask({ range: 'bytes=50-', 'if-range': other }), [200, null, '0123456789'], other);
+  }
+  assert.deepEqual(await ask({ range: 'bytes=2-4', 'if-none-match': etag }), [304, null, '']);
+
+  // HEAD describes the whole file.
+  const head = await fileRequest('docs/clip.mp4', { range: 'bytes=2-4' }, 'HEAD');
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), '10');
+});
+
+test('part of a file is as protected as the whole of it', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  await seed(storage, 'docs', [['nota.html', '<p>0123456789</p>', 'text/html']]);
+  const range = { range: 'bytes=0-3' };
+  const same = async (headers, statuses) => {
+    const [whole, part, none] = [await fileRequest('docs/nota.html', headers), await fileRequest('docs/nota.html', { ...headers, ...range }), await fileRequest('docs/nota.html', { ...headers, range: 'bytes=99-' })];
+    assert.deepEqual([whole.status, part.status, none.status], statuses);
+    for (const name of ['cache-control', 'content-security-policy', 'content-type', 'x-content-type-options', 'x-robots-tag']) {
+      assert.equal(part.headers.get(name), whole.headers.get(name), name);
+      assert.equal(none.headers.get(name), whole.headers.get(name), name);
+    }
+    return part;
+  };
+  assert.match((await same({}, [200, 206, 416])).headers.get('content-security-policy'), /^sandbox /);
+
+  const meta = await storage.getMeta('docs');
+  await storage.saveMeta('docs', { ...meta, expiresAt: SOON });
+  assert.match((await same({}, [200, 206, 416])).headers.get('cache-control'), /^private/);
+
+  await storage.saveMeta('docs', { ...meta, passwordHash: await hashPassword('a long password') });
+  await same({}, [401, 401, 401]);
+  const unlock = await handleUnlockShare(
+    new Request('https://share.example.invalid/docs/unlock', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: 'a long password' }) }),
+    { params: Promise.resolve({ slug: 'docs' }) }
+  );
+  const cookie = unlock.headers.get('set-cookie').split(';')[0];
+  assert.match((await same({ cookie }, [200, 206, 416])).headers.get('cache-control'), /^private, no-cache/);
+
+  await storage.saveMeta('docs', { ...meta, expiresAt: '2020-01-01T00:00:00.000Z' });
+  await same({}, [404, 404, 404]);
 });

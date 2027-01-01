@@ -29,6 +29,7 @@ A lightweight Next.js service on Vercel backed by Vercel Blob, serving standalon
   * Ceiling for each file is `SHARE_MAX_FILE_MB`, enforced by token constraints.
 * **HTTP Caching that survives an update**:
   * A file can be replaced in place and keep its URL, so nothing is cached as immutable. Unprotected, unexpiring shares and files: `public, max-age=0, must-revalidate` with the store's `ETag`; a browser's `If-None-Match` goes through to Blob, which answers `304` without moving the bytes when nothing changed.
+  * Files answer a single `Range` of bytes with `206` (or `416`), so a video can be seeked and a download resumed; `If-Range` is honoured, and a request for several ranges gets the whole file.
   * Password-protected shares: `private, no-cache`. Shared caches never retain protected content.
   * Expiring shares: `private, max-age=0, must-revalidate`. Evaluated on every request.
   * Every read of `__meta.json` and of file bytes bypasses Blob's CDN cache (`useCache: false`), and every write asks for the shortest cache the store allows. Blob otherwise serves reads from a cache for up to a minute after a delete or an overwrite, which is how a file just deleted read as "already exists" and how a file just added could be dropped by the next write.

@@ -79,6 +79,18 @@ export interface AssetRead {
   etag: string;
   /** True when the caller's `ifNoneMatch` matched and nothing was transferred. */
   notModified: boolean;
+  /**
+   * The `Content-Range` of the answer, set when a `range` was answered as one: `stream` and `size`
+   * are then those of the part, or there is no stream because the file has none of the bytes asked
+   * for. Absent when the whole file came back.
+   */
+  contentRange?: string;
+}
+
+export interface GetAssetOptions {
+  ifNoneMatch?: string;
+  /** A single byte range, as the `Range` header writes it. The store may answer with the whole file. */
+  range?: string;
 }
 
 export interface AssetHead {
@@ -205,7 +217,7 @@ export interface StorageProvider {
     contentType: string,
     options?: PutAssetOptions
   ): Promise<{ url: string; size: number; etag: string }>;
-  getAsset(slug: string, filename: string, options?: { ifNoneMatch?: string }): Promise<AssetRead | null>;
+  getAsset(slug: string, filename: string, options?: GetAssetOptions): Promise<AssetRead | null>;
   /**
    * A file's text with the ETag a conditional write (`ifMatch`) compares against. Use this, never
    * `getAsset`, to read something you are about to rewrite: see `VercelBlobStorage.readForUpdate`.
@@ -372,7 +384,7 @@ export class VercelBlobStorage implements StorageProvider {
   async getAsset(
     slug: string,
     filename: string,
-    options: { ifNoneMatch?: string } = {}
+    options: GetAssetOptions = {}
   ): Promise<AssetRead | null> {
     const assetPath = `${slug}/${filename}`;
     try {
@@ -381,7 +393,7 @@ export class VercelBlobStorage implements StorageProvider {
         token: this.token,
         useCache: false,
         ifNoneMatch: options.ifNoneMatch,
-        headers: IDENTITY,
+        headers: options.range ? { ...IDENTITY, range: options.range } : IDENTITY,
       });
       if (!result) return null;
       if (result.statusCode === 304) {
@@ -396,9 +408,16 @@ export class VercelBlobStorage implements StorageProvider {
         size: result.blob.size,
         etag: result.blob.etag,
         notModified: false,
+        // The SDK reports a partial answer as a 200 too: only this header tells them apart.
+        contentRange: result.headers.get('content-range') ?? undefined,
       };
     } catch (err: unknown) {
       if (isNotFound(err)) return null;
+      // A 416 has no error of its own in the SDK, which names the status only in the message.
+      if (options.range && /\bFailed to fetch blob: 416\b/.test((err as Error)?.message ?? '')) {
+        const now = await this.headPath(assetPath);
+        return now && { stream: null, contentType: '', size: 0, etag: now.etag, notModified: false, contentRange: `bytes */${now.size}` };
+      }
       throw err;
     }
   }
@@ -663,7 +682,7 @@ export class MemoryStorage implements StorageProvider {
   async getAsset(
     slug: string,
     filename: string,
-    options: { ifNoneMatch?: string } = {}
+    options: GetAssetOptions = {}
   ): Promise<AssetRead | null> {
     const entry = this.blobs.get(`${slug}/${filename}`);
     if (!entry) return null;
@@ -672,9 +691,21 @@ export class MemoryStorage implements StorageProvider {
       return { stream: null, contentType: '', size: 0, etag, notModified: true };
     }
 
+    const total = entry.data.length;
+    const asked = options.range?.match(/^bytes=(\d*)-(\d*)$/);
+    let data = entry.data;
+    let contentRange: string | undefined;
+    if (asked) {
+      const first = asked[1] ? Number(asked[1]) : Math.max(0, total - Number(asked[2]));
+      const last = asked[1] && asked[2] ? Math.min(Number(asked[2]), total - 1) : total - 1;
+      if (first > last) return { stream: null, contentType: '', size: 0, etag, notModified: false, contentRange: `bytes */${total}` };
+      data = data.subarray(first, last + 1);
+      contentRange = `bytes ${first}-${last}/${total}`;
+    }
+
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(entry.data);
+        controller.enqueue(data);
         controller.close();
       },
     });
@@ -682,9 +713,10 @@ export class MemoryStorage implements StorageProvider {
     return {
       stream,
       contentType: entry.contentType,
-      size: entry.data.length,
+      size: data.length,
       etag,
       notModified: false,
+      contentRange,
     };
   }
 

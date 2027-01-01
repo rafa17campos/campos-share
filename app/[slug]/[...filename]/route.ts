@@ -21,6 +21,17 @@ function notFound(): Response {
   });
 }
 
+/**
+ * The `Range` header when it asks for one range of bytes, which is what players seek with and
+ * downloads resume with. Several ranges, or anything else, get the whole file, as HTTP allows.
+ */
+function singleRange(request: Request): string | undefined {
+  if (request.method !== 'GET') return undefined;
+  const asked = request.headers.get('range')?.trim().match(/^bytes=(?:(\d+)-(\d*)|-(\d+))$/i);
+  if (!asked || (asked[2] && Number(asked[2]) < Number(asked[1]))) return undefined;
+  return asked[0].toLowerCase();
+}
+
 export async function GET(
   request: Request,
   { params }: { params: Promise<{ slug: string; filename: string[] }> }
@@ -80,9 +91,15 @@ export async function GET(
   // A file can be replaced in place and keep its URL, so nothing may cache it as immutable. Every
   // response carries the store's ETag and the browser's If-None-Match goes through to the store,
   // which answers 304 without moving the bytes when nothing changed.
-  const asset = await storage.getAsset(slug, assetName, {
-    ifNoneMatch: request.headers.get('if-none-match') ?? undefined,
-  });
+  const ifNoneMatch = request.headers.get('if-none-match') ?? undefined;
+  let asset = await storage.getAsset(slug, assetName, { ifNoneMatch, range: singleRange(request) });
+  // If-Range asks for the part only if the file is still the one the caller has the rest of. It is
+  // compared here, so it does not depend on the store doing it; a weak ETag never qualifies.
+  const ifRange = request.headers.get('if-range')?.trim();
+  if (asset?.contentRange && ifRange && (ifRange.startsWith('W/') || ifRange !== asset.etag)) {
+    await asset.stream?.cancel();
+    asset = await storage.getAsset(slug, assetName, { ifNoneMatch });
+  }
   if (!asset) {
     return notFound();
   }
@@ -100,16 +117,21 @@ export async function GET(
     'Cache-Control': cacheControl,
     'X-Robots-Tag': 'noindex, nofollow',
     'X-Content-Type-Options': 'nosniff',
+    'Accept-Ranges': 'bytes',
     ETag: asset.etag,
   };
   if (sandboxed) {
     headers['Content-Security-Policy'] = UNTRUSTED_CONTENT_POLICY;
   }
 
+  if (asset.contentRange) headers['Content-Range'] = asset.contentRange;
+  if (asset.contentRange && !asset.stream) {
+    return new Response(null, { status: 416, headers });
+  }
   if (asset.notModified || !asset.stream) {
     return new Response(null, { status: 304, headers });
   }
 
   headers['Content-Length'] = String(asset.size);
-  return new Response(asset.stream, { status: 200, headers });
+  return new Response(asset.stream, { status: asset.contentRange ? 206 : 200, headers });
 }

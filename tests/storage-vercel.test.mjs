@@ -8,14 +8,15 @@ process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 process.env.VERCEL_BLOB_API_URL = 'https://blob-api.test/api/blob';
 process.env.VERCEL_BLOB_RETRIES = '0';
 
-import { AssetConflictError, VercelBlobStorage, MetaConflictError } from '../lib/storage.ts';
+import { AssetConflictError, VercelBlobStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
+import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
 import { appendAssets, createShare } from '../lib/shares.ts';
 import { PAGE_DB_ASSET_NAME, listDocuments, writeDocument, deleteDocument } from '../lib/pageDb.ts';
 
 const STORE = 'store123';
 const TOKEN = `vercel_blob_rw_${STORE}_secret`;
 /** What the fake Blob should get wrong next. */
-const faults = { loseNextPutAnswer: false };
+const faults = { loseNextPutAnswer: false, ignoreRange: false };
 
 /**
  * Enough of Vercel Blob to run VercelBlobStorage against: the API (head, put with ifMatch and
@@ -104,6 +105,19 @@ async function fakeBlob() {
       const big = blob.data.length > 1000;
       const identity = String(req.headers['accept-encoding'] ?? '').includes('identity');
       const headers = { etag: big ? `W/"cdn-${blob.etag.slice(1, 9)}"` : blob.etag, 'content-type': blob.contentType };
+      const range = !faults.ignoreRange && req.headers.range?.match(/^bytes=(\d*)-(\d*)$/);
+      if (range) {
+        const total = blob.data.length;
+        const first = range[1] ? Number(range[1]) : Math.max(0, total - Number(range[2]));
+        const last = range[1] && range[2] ? Math.min(Number(range[2]), total - 1) : total - 1;
+        if (first > last) {
+          res.writeHead(416, { 'content-range': `bytes */${total}` });
+          return res.end();
+        }
+        const part = blob.data.subarray(first, last + 1);
+        res.writeHead(206, { ...headers, 'content-length': String(part.length), 'content-range': `bytes ${first}-${last}/${total}` });
+        return res.end(part);
+      }
       if (big && !identity) headers['transfer-encoding'] = 'chunked';
       else headers['content-length'] = String(blob.data.length);
       res.writeHead(200, headers);
@@ -285,4 +299,26 @@ test('an upload URL allows the bare type, which is what the store compares', asy
   const files = [{ name: 'a.txt', contentType: 'text/plain; charset=utf-8', sizeBytes: 1 }];
   const { tokens } = await new VercelBlobStorage(TOKEN).createUploadTokens('docs', files);
   assert.equal(new URL(tokens[0].uploadUrl).searchParams.get('vercel-blob-allowed-content-types'), 'text/plain');
+});
+
+test('a range of a file comes back as that part of it, and a store that ignores it sends it whole', async () => {
+  await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  setStorageForTesting(storage);
+  const body = Buffer.from(Array.from({ length: 3000 }, (_, i) => i % 251));
+  await storage.putAsset('docs', 'clip.mp4', body, 'video/mp4');
+  await storage.saveMeta('docs', { slug: 'docs', title: 'D', lang: 'es', createdAt: new Date().toISOString(), kind: 'generated', assets: [{ name: 'clip.mp4', originalName: 'clip.mp4', contentType: 'video/mp4', sizeBytes: 3000 }] });
+  const ask = async (range) => {
+    const res = await handleStreamAsset(new Request('https://share.example.invalid/docs/clip.mp4', { headers: { range } }), { params: Promise.resolve({ slug: 'docs', filename: ['clip.mp4'] }) });
+    return [res.status, res.headers.get('content-range'), res.headers.get('content-length'), Buffer.from(await res.arrayBuffer())];
+  };
+  assert.deepEqual(await ask('bytes=1000-1999'), [206, 'bytes 1000-1999/3000', '1000', body.subarray(1000, 2000)]);
+  assert.deepEqual(await ask('bytes=-10'), [206, 'bytes 2990-2999/3000', '10', body.subarray(2990)]);
+  assert.deepEqual(await ask('bytes=3000-'), [416, 'bytes */3000', null, Buffer.alloc(0)]);
+  faults.ignoreRange = true;
+  try {
+    assert.deepEqual(await ask('bytes=1000-1999'), [200, null, '3000', body]);
+  } finally {
+    faults.ignoreRange = false;
+  }
 });
