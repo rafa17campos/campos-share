@@ -12,7 +12,7 @@
 import crypto from 'node:crypto';
 import type { AuthInfo, CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { ASSET_NAME_RULE, MIN_PASSWORD_LENGTH, rejectContentType } from '../shareInput.ts';
+import { ASSET_NAME_RULE, MIN_PASSWORD_LENGTH, dropAbandoned, rejectContentType } from '../shareInput.ts';
 import { AssetConflictError, type ShareMeta, type StorageProvider } from '../storage.ts';
 import {
   appendAssets,
@@ -383,6 +383,8 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         }
       }
 
+      // No record names this file, so a day-old one is a leftover, which would only be in the way.
+      await dropAbandoned(storage, slug, args.filename);
       let etag: string;
       try {
         ({ etag } = await storage.putAsset(slug, args.filename, bytes, contentType, { ifAbsent: true }));

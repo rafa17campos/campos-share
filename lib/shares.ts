@@ -863,9 +863,10 @@ function isOrphan(meta: ShareMeta | null, name: string): boolean {
  * in a folder those two are leftovers as well.
  *
  * What is deleted can no longer be published (see PUBLISHABLE_AGE_MS), so the record, read again
- * right before, names it if it ever will. The one way back is to upload it again, and its age, also
- * read again, tells. Between that and the deletion there are two requests to the store; an upload
- * that lands there with the same bytes is lost, and publishing it then says that it does not exist.
+ * right before, names it if it ever will. The one way back is to upload it again: other bytes change
+ * its ETag, and its age, also read again, tells if the store renewed it. Between that and the deletion
+ * there are two requests to the store; an upload that lands there with the same bytes is lost, and
+ * publishing it then says that it does not exist.
  */
 export async function sweepOrphans(storage: StorageProvider): Promise<SweepResult> {
   const cutoff = Date.now() - SWEEP_AGE_MS;

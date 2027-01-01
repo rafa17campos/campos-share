@@ -121,7 +121,7 @@ Creates a share record after assets have been uploaded to Blob.
     ]
   }
   ```
-* **Errors**: `400` (validation failure, or a declared asset does not exist in Blob or was uploaded over 23 hours ago), `401`, `409` (slug exists).
+* **Errors**: `400` (validation failure, or a declared asset does not exist in Blob or was uploaded a day ago or more), `401`, `409` (slug exists).
 
 ### 3. `GET /api/shares`
 Lists all active shares.
@@ -167,8 +167,8 @@ Removes one file and prunes its blob. A generated share must keep at least one f
 Deletes what was uploaded and never published. Nothing runs it on a schedule.
 * A `<slug>/` prefix without `__meta.json`, once its newest blob is over 24 hours old.
 * In a share that exists, files over 24 hours old that its record does not name. `__meta.json` is never touched, nor are the `__page.html` and `__db.json` of a page; in a folder those two are leftovers of an earlier page and go too.
-* The file's age and the record are read again right before each deletion, so a file uploaded again since it was listed is kept.
-* A file that no record names can be published for 23 hours after its upload; then it has to be uploaded again (`"overwrite": true`). That hour keeps the sweep away from a file being published.
+* The file's age and the record are read again right before each deletion, so a file uploaded again or published since it was listed is kept.
+* A file that no record names can be published until ten minutes before it is 24 hours old. Those ten minutes keep the sweep away from a file being published. Publishing it later is refused and deletes it, so that it can be uploaded again under the same name.
 * **Response (`200 OK`)**: `{ "sweptPrefixes": ["old-upload"], "count": 1, "sweptFiles": ["hotel-comparison/borrador.pdf"] }`; `count` is the number of prefixes.
 
 ---

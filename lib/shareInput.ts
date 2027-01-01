@@ -35,18 +35,18 @@ export type ShareInputBody = {
 /** Shortest password a share can be given. One set before this rule keeps opening its share. */
 export const MIN_PASSWORD_LENGTH = 8;
 
-const HOUR_MS = 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
 
-/** How old a file that no record names has to be for `sweepOrphans` to delete it. */
-export const SWEEP_AGE_MS = 24 * HOUR_MS;
+/** How old a file that no record names has to be to be deleted, by `sweepOrphans` or by `dropAbandoned`. */
+export const SWEEP_AGE_MS = 24 * 60 * MINUTE_MS;
 
 /**
- * How old such a file may be and still be published. The sweep cannot see a publication under way,
- * which has found its file and not written its record yet, and publishing leaves no mark on the file.
- * So what can be swept can no longer be published: the hour in between is far more than a request
- * lives. Uploading the file again makes it new, also when its bytes are the same.
+ * How old such a file may be and still be published. Nobody can see a publication under way, which
+ * has found its file and not written its record yet, and publishing leaves no mark on the file. So
+ * what can be deleted can no longer be published: the ten minutes in between are more than a request
+ * lives.
  */
-export const PUBLISHABLE_AGE_MS = SWEEP_AGE_MS - HOUR_MS;
+export const PUBLISHABLE_AGE_MS = SWEEP_AGE_MS - 10 * MINUTE_MS;
 
 export const SHA256_HEX = /^[0-9a-f]{64}$/;
 
@@ -176,6 +176,15 @@ export function rejectContentType(contentType: string): ShareInputRejection | nu
   return { error: `"${contentType}" is not a content type. Send a single "type/subtype", with parameters if needed`, status: 400 };
 }
 
+/**
+ * Deletes a file that no record names, if it is old enough, so that its name can be used again.
+ * Uploading over it might not do: a store may keep the date of a file that gets the same bytes.
+ */
+export async function dropAbandoned(storage: StorageProvider, slug: string, name: string): Promise<boolean> {
+  const head = await storage.headAsset(slug, name);
+  return head !== null && Date.now() - head.uploadedAt > SWEEP_AGE_MS && storage.deleteAssetAt(slug, name, head.etag);
+}
+
 /** The stored file a share is about to name, or why it cannot. `known` are the files its record already names. */
 export async function findUpload(
   storage: StorageProvider,
@@ -188,10 +197,10 @@ export async function findUpload(
     return { error: `Declared asset "${name}" does not exist in storage under prefix "${slug}/"`, status: 400 };
   }
   if (Date.now() - head.uploadedAt > PUBLISHABLE_AGE_MS && !known.some((a) => a.name === name)) {
-    return {
-      error: `"${slug}/${name}" was uploaded too long ago to be published. Upload it again, with "overwrite": true, or under another name`,
-      status: 400,
-    };
+    const next = (await dropAbandoned(storage, slug, name))
+      ? 'It has been deleted: upload it again'
+      : 'Try again in ten minutes, or upload it under another name';
+    return { error: `"${slug}/${name}" was uploaded too long ago to be published. ${next}`, status: 400 };
   }
   return head;
 }

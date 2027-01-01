@@ -107,7 +107,7 @@ export interface AssetHead {
   size: number;
   contentType: string;
   etag: string;
-  /** Epoch ms of its last write, even one of the same bytes, which leaves the ETag as it was. */
+  /** Epoch ms of its last write. One of the same bytes leaves the ETag as it was, and may leave this too. */
   uploadedAt: number;
 }
 

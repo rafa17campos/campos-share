@@ -730,6 +730,19 @@ const put = (storage, path, ms, data = path) => {
   age(storage, path, ms);
 };
 
+/** Makes the storage keep the date of a file that is stored again with the same bytes. */
+function keepDates(storage) {
+  const { putAsset } = storage;
+  storage.putAsset = async (...args) => {
+    const path = `${args[0]}/${args[1]}`;
+    const before = storage.blobs.get(path);
+    const written = await putAsset.apply(storage, args);
+    const after = storage.blobs.get(path);
+    if (before && Buffer.from(before.data).equals(after.data)) after.uploadedAt = before.uploadedAt;
+    return written;
+  };
+}
+
 test('the sweep takes an upload never published only when all of it is old', async () => {
   const storage = new MemoryStorage();
   put(storage, 'abandonada/a.txt', 3 * DAY);
@@ -797,9 +810,9 @@ test('a file too old to be told from an abandoned one is not published, unless t
   const storage = new MemoryStorage();
   await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
   age(storage, 'docs/a.txt', 30 * DAY);
-  put(storage, 'docs/late.txt', DAY - 30 * 60 * 1000);
-  put(storage, 'docs/in-time.txt', DAY - 90 * 60 * 1000);
-  put(storage, 'nueva/late.txt', DAY - 30 * 60 * 1000);
+  put(storage, 'docs/late.txt', DAY - 5 * 60 * 1000);
+  put(storage, 'docs/in-time.txt', DAY - 15 * 60 * 1000);
+  put(storage, 'nueva/late.txt', DAY - 5 * 60 * 1000);
   const before = await storage.readMeta('docs');
   for (const refused of [
     await appendAssets(storage, 'docs', [text('late.txt')]),
@@ -807,7 +820,7 @@ test('a file too old to be told from an abandoned one is not published, unless t
     await createShare(storage, 'nueva', folderOf('late.txt')),
   ]) {
     assert.equal(refused.status, 400);
-    assert.match(refused.error, /late\.txt" was uploaded too long ago.*Upload it again/);
+    assert.match(refused.error, /late\.txt" was uploaded too long ago.*Try again in ten minutes/);
   }
   assert.equal((await storage.readMeta('docs')).etag, before.etag);
   assert.equal(await storage.getMeta('nueva'), null);
@@ -816,6 +829,30 @@ test('a file too old to be told from an abandoned one is not published, unless t
   assert.equal((await replaceShare(storage, 'docs', folderOf('a.txt', 'in-time.txt'))).meta.assets.length, 2);
   await storage.putAsset('docs', 'late.txt', 'docs/late.txt', 'text/plain');
   assert.equal((await appendAssets(storage, 'docs', [text('late.txt')])).meta.assets.length, 3, 'uploaded again with the same bytes');
+});
+
+test('a file uploaded and forgotten does not keep its name', async () => {
+  const publications = {
+    append: (storage) => appendAssets(storage, 'docs', [text('b.txt')]),
+    replace: (storage) => replaceShare(storage, 'docs', folderOf('a.txt', 'b.txt')),
+    create: (storage) => createShare(storage, 'docs', folderOf('b.txt')),
+  };
+  for (const [how, publish] of Object.entries(publications)) {
+    for (const renews of [true, false]) {
+      for (const again of ['the same', 'others']) {
+        const label = `${how}, ${again}, ${renews ? 'renewed' : 'not renewed'}`;
+        const storage = new MemoryStorage();
+        if (!renews) keepDates(storage);
+        if (how !== 'create') await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+        put(storage, 'docs/b.txt', 2 * DAY, 'the same');
+        const refused = await publish(storage);
+        assert.match(refused.error, /too long ago.*deleted: upload it again/, label);
+        assert.ok(!storage.blobs.has('docs/b.txt'), label);
+        await storage.putAsset('docs', 'b.txt', again, 'text/plain');
+        assert.ok((await publish(storage)).meta?.assets.some((a) => a.name === 'b.txt'), label);
+      }
+    }
+  }
 });
 
 test('a sweep never takes a file that is being published', async () => {
@@ -829,7 +866,7 @@ test('a sweep never takes a file that is being published', async () => {
     create: (storage) => createShare(storage, 'nueva', folderOf('b.txt')),
   };
   for (const [how, publish] of Object.entries(publications)) {
-    for (const ms of [DAY - 90 * 60 * 1000, DAY - 30 * 60 * 1000, 2 * DAY]) {
+    for (const ms of [DAY - 15 * 60 * 1000, DAY - 5 * 60 * 1000, 2 * DAY]) {
       const storage = new MemoryStorage();
       await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
       for (const slug of ['docs', 'nueva']) put(storage, `${slug}/b.txt`, ms);

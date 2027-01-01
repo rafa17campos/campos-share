@@ -19,7 +19,7 @@ import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/s
 import { closeMcpHandlerForTesting, serveMcp } from '../lib/mcp/server.ts';
 import { GET as handleViewShare } from '../app/[slug]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
-import { contentVersion, createShare, replaceShare } from '../lib/shares.ts';
+import { contentVersion, createShare, removeAsset, replaceShare } from '../lib/shares.ts';
 import { verifyPassword } from '../lib/auth.ts';
 import { toolCallLimiter } from '../lib/mcp/ratelimit.ts';
 import { signAccessToken } from '../lib/oauth/tokens.ts';
@@ -462,6 +462,56 @@ test('an upload that cannot be recorded takes its bytes with it', async () => {
   await client.close();
   assert.equal(result.isError, true);
   assert.equal(await storage.getAsset('nueva', 'a.txt'), null);
+});
+
+test('a file left unpublished long ago is not in the way of a new one', async () => {
+  const contents = async (storage) => new Response((await storage.getAsset('docs', 'a.txt')).stream).text();
+  for (const existing of [true, false]) {
+    for (const renews of [true, false]) {
+      for (const content of ['the same', 'others']) {
+        const label = `${existing} ${renews} ${content}`;
+        const storage = fresh();
+        if (existing) {
+          await storage.putAsset('docs', 'z.txt', 'z', 'text/plain');
+          await createShare(storage, 'docs', { title: 'D', lang: 'es', kind: 'generated', assets: [{ name: 'z.txt', contentType: 'text/plain' }] });
+        }
+        const abandon = async () => {
+          await storage.putAsset('docs', 'a.txt', 'the same', 'text/plain');
+          storage.blobs.get('docs/a.txt').uploadedAt = new Date(Date.now() - 48 * 60 * 60 * 1000);
+        };
+        // What the presigned URL with "overwrite" does, in a store that may keep the date for the same bytes.
+        const overwrite = async () => {
+          const before = storage.blobs.get('docs/a.txt');
+          await storage.putAsset('docs', 'a.txt', content, 'text/plain');
+          if (!renews && before && content === 'the same') storage.blobs.get('docs/a.txt').uploadedAt = before.uploadedAt;
+        };
+        const client = await connect(STATIC_TOKEN);
+        const call = (name, args) => client.callTool({ name, arguments: args });
+
+        await abandon();
+        const uploaded = await call('upload_file', { prefix: 'docs', filename: 'a.txt', content, encoding: 'text' });
+        assert.ok(!uploaded.isError, `${label}: ${uploaded.content[0].text}`);
+        assert.equal(await contents(storage), content);
+        assert.ok((await storage.getMeta('docs')).assets.some((a) => a.name === 'a.txt'), label);
+
+        await removeAsset(storage, 'docs', 'a.txt');
+        await abandon();
+        const late = await call('complete_upload', { path: 'docs/a.txt' });
+        assert.match(late.content[0].text, /deleted: upload it again/);
+        await abandon();
+        await overwrite();
+        let completed = await call('complete_upload', { path: 'docs/a.txt' });
+        if (completed.isError) {
+          assert.match(completed.content[0].text, /deleted: upload it again/);
+          await overwrite();
+          completed = await call('complete_upload', { path: 'docs/a.txt' });
+        }
+        await client.close();
+        assert.ok(!completed.isError, `${label}: ${completed.content[0].text}`);
+        assert.equal(await contents(storage), content);
+      }
+    }
+  }
 });
 
 test('an upload with an unusable content type stores nothing', async () => {
