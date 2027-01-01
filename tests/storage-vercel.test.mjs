@@ -10,7 +10,7 @@ process.env.VERCEL_BLOB_RETRIES = '0';
 
 import { AssetConflictError, VercelBlobStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
-import { appendAssets, createShare, sweepOrphans } from '../lib/shares.ts';
+import { appendAssets, createShare, removeAsset, sweepOrphans } from '../lib/shares.ts';
 import { PAGE_DB_ASSET_NAME, listDocuments, writeDocument, deleteDocument } from '../lib/pageDb.ts';
 
 const STORE = 'store123';
@@ -91,6 +91,8 @@ async function fakeBlob() {
       blobs.set(pathname, blob);
       if (faults.loseNextPutAnswer) {
         faults.loseNextPutAnswer = false;
+        // What the SDK's retry is told: the file is no longer the one it was going to replace.
+        if (ifMatch) return json(res, 412, { error: { code: 'precondition_failed', message: 'ETag mismatch' } });
         return json(res, 400, { error: { code: 'bad_request', message: 'This blob already exists' } });
       }
       return json(res, 200, { url: '', downloadUrl: '', pathname, contentType: blob.contentType, contentDisposition: '', etag: blob.etag });
@@ -339,4 +341,30 @@ test('the sweep reads ages from the listing and deletes only the file it listed'
   };
   assert.deepEqual(await sweepOrphans(storage, day), { prefixes: ['nadie'], files: ['docs/old.txt'] });
   assert.deepEqual([...fake.blobs.keys()].sort(), ['docs/__meta.json', 'docs/again.txt', 'docs/named.txt', 'docs/recent.txt']);
+});
+
+test('a conditional write whose answer got lost is done, not a conflict', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  const file = (name) => ({ name, contentType: 'text/plain' });
+  for (const name of ['a.txt', 'b.txt']) await storage.putAsset('docs', name, name, 'text/plain');
+  await createShare(storage, 'docs', { title: 'D', lang: 'es', kind: 'generated', assets: [file('a.txt')] });
+
+  faults.loseNextPutAnswer = true;
+  const appended = await appendAssets(storage, 'docs', [file('b.txt')]);
+  assert.deepEqual(appended.meta?.assets.map((a) => a.name), ['a.txt', 'b.txt'], JSON.stringify(appended));
+  faults.loseNextPutAnswer = true;
+  const removed = await removeAsset(storage, 'docs', 'b.txt');
+  assert.equal(removed.meta?.assets.length, 1, JSON.stringify(removed));
+  assert.ok(!fake.blobs.has('docs/b.txt'));
+
+  await createShare(storage, 'lista', { title: 'L', lang: 'es', kind: 'uploaded', html: '<p>x</p>', database: true });
+  faults.loseNextPutAnswer = true;
+  assert.equal((await writeDocument(storage, 'lista', 'items', 'add', undefined, 1)).created, true);
+  assert.equal((await listDocuments(storage, 'lista', 'items')).length, 1);
+
+  // One that somebody else won is still a conflict.
+  const { etag } = await storage.headAsset('docs', 'a.txt');
+  await storage.putAsset('docs', 'a.txt', 'theirs', 'text/plain');
+  await assert.rejects(storage.putAsset('docs', 'a.txt', 'mine', 'text/plain', { ifMatch: etag }), AssetConflictError);
 });

@@ -207,6 +207,10 @@ function isNotFound(err: unknown): boolean {
   );
 }
 
+function isPreconditionFailed(err: unknown): boolean {
+  return err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError';
+}
+
 export interface SaveMetaOptions {
   /** Write only if the record still carries this ETag; otherwise throw `MetaConflictError`. */
   ifMatch?: string;
@@ -334,17 +338,13 @@ export class VercelBlobStorage implements StorageProvider {
       });
       return rev;
     } catch (err: unknown) {
-      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') {
-        throw new MetaConflictError(slug);
-      }
+      const refused = isPreconditionFailed(err);
       // As in putAsset, a create-only put onto an existing record has no error of its own. The SDK
       // retries, so the record found may be the one just written: `rev` tells it apart.
-      if (options.ifAbsent) {
+      if (refused || options.ifAbsent) {
         const now = await this.fetchBytes(metaPath).catch(() => null);
-        if (now) {
-          if (new TextDecoder().decode(now) === body) return rev;
-          throw new MetaConflictError(slug);
-        }
+        if (now && new TextDecoder().decode(now) === body) return rev;
+        if (refused || now) throw new MetaConflictError(slug);
       }
       throw err;
     }
@@ -371,19 +371,15 @@ export class VercelBlobStorage implements StorageProvider {
         ...(options.ifMatch ? { ifMatch: options.ifMatch } : {}),
       });
     } catch (err: unknown) {
-      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') {
-        throw new AssetConflictError(slug, filename);
-      }
+      const refused = isPreconditionFailed(err);
       // Blob has no dedicated error for a create-only put onto an existing pathname (the SDK reports
       // it as an unknown error), so ask the store. The SDK retries, so a file with these very bytes
       // is this write, whose answer got lost; any other was created by somebody else.
-      if (options.ifAbsent) {
+      if (refused || options.ifAbsent) {
         const now = await this.readForUpdate(assetPath).catch(() => null);
-        if (now) {
-          const bytes = Buffer.from(body);
-          if (!bytes.equals(now.data)) throw new AssetConflictError(slug, filename);
-          return { url: assetPath, size: bytes.length, etag: now.etag };
-        }
+        const bytes = Buffer.from(body);
+        if (now && bytes.equals(now.data)) return { url: assetPath, size: bytes.length, etag: now.etag };
+        if (refused || now) throw new AssetConflictError(slug, filename);
       }
       throw err;
     }
@@ -494,7 +490,7 @@ export class VercelBlobStorage implements StorageProvider {
       await del(`${slug}/${filename}`, { token: this.token, ifMatch: etag });
       return true;
     } catch (err: unknown) {
-      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') return false;
+      if (isPreconditionFailed(err)) return false;
       throw err;
     }
   }
