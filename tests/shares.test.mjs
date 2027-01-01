@@ -526,6 +526,7 @@ test('part of a file is as protected as the whole of it', async () => {
 
   await storage.saveMeta('docs', { ...meta, passwordHash: await hashPassword('a long password') });
   await same({}, [401, 401, 401]);
+  await same({ cookie: 'share_unlock_docs=%E0%A4%A' }, [401, 401, 401]);
   const unlock = await handleUnlockShare(
     new Request('https://share.example.invalid/docs/unlock', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: 'a long password' }) }),
     { params: Promise.resolve({ slug: 'docs' }) }

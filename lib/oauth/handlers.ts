@@ -371,8 +371,14 @@ function readClientCredentials(request: Request, params: URLSearchParams): Clien
     }
     const colon = decoded.indexOf(':');
     if (colon < 0) return oauthError('invalid_client', 'Malformed Authorization header', 401);
-    const clientId = decodeURIComponent(decoded.slice(0, colon));
-    const secret = decodeURIComponent(decoded.slice(colon + 1));
+    let clientId: string;
+    let secret: string;
+    try {
+      clientId = decodeURIComponent(decoded.slice(0, colon));
+      secret = decodeURIComponent(decoded.slice(colon + 1));
+    } catch {
+      return oauthError('invalid_client', 'Malformed Authorization header', 401);
+    }
     const bodyClientId = params.get('client_id');
     if (bodyClientId && bodyClientId !== clientId) {
       return oauthError('invalid_request', 'client_id in the body does not match the Authorization header');

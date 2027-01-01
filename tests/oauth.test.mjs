@@ -457,6 +457,15 @@ test('a confidential client must authenticate at the token endpoint, by header o
   assert.equal(wrong.status, 401);
   assert.equal(wrong.headers.get('www-authenticate'), 'Basic realm="oauth"');
 
+  for (const malformed of ['%zz:secret', `${client.client_id}:%e0%a4%a`]) {
+    const res = await tokenRequest(
+      { grant_type: 'authorization_code', code, code_verifier: verifier },
+      { authorization: `Basic ${Buffer.from(malformed).toString('base64')}` }
+    );
+    assert.equal(res.status, 401, malformed);
+    assert.equal(res.body.error, 'invalid_client');
+  }
+
   const viaHeader = await tokenRequest(
     { grant_type: 'authorization_code', code, code_verifier: verifier },
     { authorization: `Basic ${Buffer.from(`${client.client_id}:${client.client_secret}`).toString('base64')}` }
