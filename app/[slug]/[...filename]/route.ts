@@ -120,6 +120,11 @@ export async function GET(
     'Accept-Ranges': 'bytes',
     ETag: asset.etag,
   };
+  // Anyone with the link can read an unprotected file, and a page published here has an opaque origin:
+  // without this its scripts could not fetch a file published next to it.
+  if (!isProtected) {
+    headers['Access-Control-Allow-Origin'] = '*';
+  }
   if (sandboxed) {
     headers['Content-Security-Policy'] = UNTRUSTED_CONTENT_POLICY;
   }

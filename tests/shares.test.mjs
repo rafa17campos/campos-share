@@ -7,7 +7,7 @@ process.env.SHARE_COOKIE_SECRET = 'cookie-secret-test-abc123';
 process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 
 import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
-import { hashPassword, verifyPassword } from '../lib/auth.ts';
+import { createUnlockCookieValue, hashPassword, unlockBinding, verifyPassword } from '../lib/auth.ts';
 import { appendAssets, contentVersion, createShare, issueUploadUrls, removeAsset, replaceAssetContent, replaceShare, sweepOrphans, syncAssetFromStorage } from '../lib/shares.ts';
 import { POST as handleAddAssets } from '../app/api/shares/[slug]/assets/route.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
@@ -503,6 +503,29 @@ test('a file can be read by ranges', async () => {
   const head = await fileRequest('docs/clip.mp4', { range: 'bytes=2-4' }, 'HEAD');
   assert.equal(head.status, 200);
   assert.equal(head.headers.get('content-length'), '10');
+});
+
+test('only files without a password can be fetched from other origins', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  await seed(storage, 'docs', [['datos.json', '{}', 'application/json']]);
+  const allowed = async (headers) => {
+    const res = await fileRequest('docs/datos.json', headers);
+    return [res.status, res.headers.get('access-control-allow-origin')];
+  };
+  assert.deepEqual(await allowed({}), [200, '*']);
+  assert.deepEqual(await allowed({ range: 'bytes=0-0' }), [206, '*']);
+  const meta = await storage.getMeta('docs');
+  await storage.saveMeta('docs', { ...meta, expiresAt: SOON });
+  assert.deepEqual(await allowed({}), [200, '*']);
+  await storage.saveMeta('docs', { ...meta, expiresAt: '2020-01-01T00:00:00.000Z' });
+  assert.deepEqual(await allowed({}), [404, null]);
+
+  const protectedMeta = { ...meta, passwordHash: await hashPassword('a long password') };
+  await storage.saveMeta('docs', protectedMeta);
+  assert.deepEqual(await allowed({}), [401, null]);
+  const cookie = `share_unlock_docs=${encodeURIComponent(createUnlockCookieValue('docs', unlockBinding(protectedMeta)))}`;
+  assert.deepEqual(await allowed({ cookie }), [200, null]);
 });
 
 test('part of a file is as protected as the whole of it', async () => {
