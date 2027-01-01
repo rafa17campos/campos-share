@@ -182,6 +182,7 @@ test('what a page needs goes inside its head, whatever its tags carry', () => {
     ['<!--[if lt IE 9]><html class="ie"><![endif]--><!--[if gt IE 8]><!--><html><!--<![endif]--><head>x', '<!--[if lt IE 9]><html class="ie"><![endif]--><!--[if gt IE 8]><!--><html lang="es"><!--<![endif]--><head>\n'],
     ['<!doctype html><p>a</p><script>"<head>"</script>', '<!doctype html><head>'],
     ['<html data-a="never closed', '<head>'],
+    ['<!-- closed the other way --!><html><head>x', '<!-- closed the other way --!><html lang="es"><head>\n'],
   ]) {
     const result = injectUploadedHtml(raw, meta);
     assert.ok(result.startsWith(start), `${raw}\n${result.slice(0, 260)}`);
@@ -193,11 +194,17 @@ test('what a page needs goes inside its head, whatever its tags carry', () => {
 test('a page made to be slow to scan is not', () => {
   const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
   const n = 200_000;
-  for (const raw of ['<!--'.repeat(n), '<!---->'.repeat(n), '<html '.repeat(n), `<html ${'a="'.repeat(n)}`, `<html ${`a='"' `.repeat(n)}`, '<html>' + '<head '.repeat(n), ' '.repeat(n) + '<'.repeat(n)]) {
+  for (const raw of ['<!--'.repeat(n), '<!--x>'.repeat(n), '<!---->'.repeat(n), '<html '.repeat(n), `<html ${'a="'.repeat(n)}`, `<html ${`a='"' `.repeat(n)}`, '<html>' + '<head '.repeat(n), ' '.repeat(n) + '<'.repeat(n)]) {
     const started = performance.now();
     injectUploadedHtml(raw, meta);
     assert.ok(performance.now() - started < 1000, raw.slice(0, 12));
   }
+});
+
+test('a comment never closed is the rest of the page', () => {
+  const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  const raw = '<!doctype html><!-- a > <html><head>x';
+  assert.ok(injectUploadedHtml(raw, meta).startsWith(`${raw}<head>`));
 });
 
 test('renderPasswordPrompt renders accessible form with action to slug unlock', () => {

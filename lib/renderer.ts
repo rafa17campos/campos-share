@@ -521,10 +521,11 @@ export type UploadedHtmlOptions = {
 
 /**
  * Past the whitespace, the comments, the XML declaration and the doctype found from `from` on, which
- * is all that can come before <html> and <head> without the parser making them up.
+ * is all that can come before <html> and <head> without the parser making them up. A comment that is
+ * never closed takes the rest of the document, as it does in a browser.
  */
 function skipToTag(html: string, from: number): number {
-  const skipped = /\s+|<!---?>|<!--[\s\S]*?-->|<[!?][^>]*>/y;
+  const skipped = /\s+|<!---?>|<!--[\s\S]*?(?:--!?>|$)|<[!?][^>]*>/y;
   let at = from;
   for (skipped.lastIndex = at; skipped.test(html); skipped.lastIndex = at) at = skipped.lastIndex;
   return at;
