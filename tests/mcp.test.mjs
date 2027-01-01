@@ -19,7 +19,7 @@ import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/s
 import { closeMcpHandlerForTesting, serveMcp } from '../lib/mcp/server.ts';
 import { GET as handleViewShare } from '../app/[slug]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
-import { createShare, replaceShare } from '../lib/shares.ts';
+import { contentVersion, createShare, replaceShare } from '../lib/shares.ts';
 import { verifyPassword } from '../lib/auth.ts';
 import { toolCallLimiter } from '../lib/mcp/ratelimit.ts';
 import { signAccessToken } from '../lib/oauth/tokens.ts';
@@ -1377,4 +1377,24 @@ test('a reserved name is refused before anything is stored, and the tools say wh
   // A share already called that still takes files.
   await seedFolder(storage, 'orphans', [['a.txt', 'a', 'text/plain']]);
   assert.ok(!(await client.callTool({ name: 'upload_file', arguments: { prefix: 'orphans', filename: 'b.txt', ...file } })).isError);
+});
+
+test('update_file returns the version of what it wrote, also when another write came right after', async () => {
+  const storage = fresh();
+  const client = await connect(await ownerToken());
+  await seedFolder(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+  const update = (content, version) => client.callTool({ name: 'update_file', arguments: { path: 'docs/a.txt', content, encoding: 'text', ...(version ? { version } : {}) } });
+  const { putAsset } = storage;
+  let mine;
+  storage.putAsset = async (...args) => {
+    storage.putAsset = putAsset;
+    mine = await putAsset.apply(storage, args);
+    assert.ok(!(await update('theirs')).isError);
+    return mine;
+  };
+  const { structuredContent } = await update('mine');
+  assert.equal(structuredContent.version, contentVersion(mine.etag));
+  const chained = await update('mine again', structuredContent.version);
+  assert.equal(chained.isError, true, 'so the next edit does not write over the other one unseen');
+  assert.equal(new TextDecoder().decode(storage.blobs.get('docs/a.txt').data), 'theirs');
 });

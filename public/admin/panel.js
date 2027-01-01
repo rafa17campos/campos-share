@@ -3,7 +3,6 @@
 import { Problem, api, copyText, el, usePasskey, wordingOf } from './common.js';
 import {
   MAX_PAGE_BYTES,
-  MIN_PASSWORD_LENGTH,
   SLUG,
   decodeHtml,
   extensionOf,
@@ -13,7 +12,7 @@ import {
   slugify,
 } from './files.js';
 import { language, t } from './messages.js';
-import { editedFields, put, upload } from './uploads.js';
+import { editedFields, passwordChange, put, upload } from './uploads.js';
 
 /** Null until the list arrives for the first time. */
 let shares = null;
@@ -428,7 +427,7 @@ function shareDialog(share) {
     return {
       ...editedFields(values(), shown),
       ...(lang ? { lang } : {}),
-      ...(unprotect.checked ? { password: null } : password.value ? { password: password.value } : {}),
+      ...passwordChange(password.value, unprotect.checked),
     };
   }
 
@@ -438,7 +437,6 @@ function shareDialog(share) {
     // Everything that can be wrong is checked before uploading anything.
     if (!title.value.trim()) throw new Problem(t.needsTitle);
     if (expires.value && new Date(expires.value) <= new Date()) throw new Problem(t.expiryPast);
-    if (!unprotect.checked && password.value && password.value.length < MIN_PASSWORD_LENGTH) throw new Problem(t.errors['password-short']);
     const asPage = page !== null && (Boolean(share) || kind.value === 'page');
     if (share && !asPage) throw new Problem(t.differentType('html'));
     if (!share && !SLUG.test(slug.value)) throw new Problem(t.errors['slug-invalid']);

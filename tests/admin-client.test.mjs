@@ -8,7 +8,7 @@ import { MIN_PASSWORD_LENGTH } from '../lib/shareInput.ts';
 
 globalThis.document ??= { documentElement: {} }; // messages.js sets the page's language when it loads
 const { MESSAGES } = await import('../public/admin/messages.js');
-const { editedFields, upload } = await import('../public/admin/uploads.js');
+const { editedFields, passwordChange, upload } = await import('../public/admin/uploads.js');
 
 const latin1 = (text) => Buffer.from(text, 'latin1');
 const asBuffer = (bytes) => new Uint8Array(bytes).buffer;
@@ -50,6 +50,16 @@ test('the panel follows the rules of the service for passwords and names', () =>
   assert.equal(PANEL_NO_NEW_FILE, NO_NEW_FILE);
   assert.equal(PANEL_MIN_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH);
   for (const { errors } of Object.values(MESSAGES)) assert.ok(errors['password-short'].includes(String(MIN_PASSWORD_LENGTH)));
+});
+
+test('a password too short is refused before anything is sent', () => {
+  for (const typed of ['1', '1234567']) assert.throws(() => passwordChange(typed, false), (err) => Object.values(MESSAGES).some((m) => err.message === m.errors['password-short']));
+  assert.deepEqual(passwordChange('12345678', false), { password: '12345678' });
+  assert.deepEqual(passwordChange('', false), {});
+  assert.deepEqual(passwordChange('1', true), { password: null }, 'the field does not count once the password is being removed');
+  // The form builds its record, which calls this, before it uploads.
+  const publish = readFileSync('public/admin/panel.js', 'utf8').match(/async function publish\(progress\)[\s\S]*?\n  }\n/)[0];
+  assert.ok(publish.indexOf('recordOf(') < publish.indexOf('upload('));
 });
 
 test('both languages have every text, and every code the server sends has one', () => {
