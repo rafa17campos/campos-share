@@ -554,6 +554,25 @@ function tagEnd(html: string, at: number, name: string): number {
   return -1;
 }
 
+/**
+ * What the <meta> tags of a document are for, as `name=robots` or `property=og:title`, in lower case.
+ * The document is gone over once: a tag that never ends takes everything after it.
+ */
+function metaKeys(html: string): Set<string> {
+  const keys = new Set<string>();
+  const opening = /<meta(?=[\s/>])/gi;
+  for (let found = opening.exec(html); found; found = opening.exec(html)) {
+    const end = tagEnd(html, found.index, 'meta');
+    if (end === -1) break;
+    // Every quoted value is matched, so that what one says is not taken for an attribute.
+    for (const [, key, value] of html.slice(found.index, end).matchAll(/(?:(?<=[\s"'/])(name|property)\s*)?=\s*("[^"]*"|'[^']*')/gi)) {
+      if (key) keys.add(`${key}=${value.slice(1, -1)}`.toLowerCase());
+    }
+    opening.lastIndex = end;
+  }
+  return keys;
+}
+
 export function injectUploadedHtml(rawHtml: string, meta: ShareMeta, options: UploadedHtmlOptions = {}): string {
   let html = rawHtml;
 
@@ -580,14 +599,15 @@ export function injectUploadedHtml(rawHtml: string, meta: ShareMeta, options: Up
   }
 
   const headInjections: string[] = [];
+  const metas = metaKeys(html);
 
   // Robots meta
-  if (!/<meta\b[^>]*name=["']robots["']/i.test(html)) {
+  if (!metas.has('name=robots')) {
     headInjections.push('<meta name="robots" content="noindex,nofollow">');
   }
 
   // Viewport
-  if (!/<meta\b[^>]*name=["']viewport["']/i.test(html)) {
+  if (!metas.has('name=viewport')) {
     headInjections.push('<meta name="viewport" content="width=device-width, initial-scale=1.0">');
   }
 
@@ -597,18 +617,18 @@ export function injectUploadedHtml(rawHtml: string, meta: ShareMeta, options: Up
   }
 
   // Description
-  if (meta.description && !/<meta\b[^>]*name=["']description["']/i.test(html)) {
+  if (meta.description && !metas.has('name=description')) {
     headInjections.push(`<meta name="description" content="${escapeHtml(meta.description)}">`);
   }
 
   // Open Graph
-  if (!/<meta\b[^>]*property=["']og:title["']/i.test(html)) {
+  if (!metas.has('property=og:title')) {
     headInjections.push(`<meta property="og:title" content="${escapeHtml(meta.title)}">`);
   }
-  if (meta.description && !/<meta\b[^>]*property=["']og:description["']/i.test(html)) {
+  if (meta.description && !metas.has('property=og:description')) {
     headInjections.push(`<meta property="og:description" content="${escapeHtml(meta.description)}">`);
   }
-  if (!/<meta\b[^>]*property=["']og:type["']/i.test(html)) {
+  if (!metas.has('property=og:type')) {
     headInjections.push('<meta property="og:type" content="website">');
   }
 

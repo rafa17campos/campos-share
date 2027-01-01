@@ -191,10 +191,28 @@ test('what a page needs goes inside its head, whatever its tags carry', () => {
   }
 });
 
+test('a page keeps the meta tags it has, however they are written', () => {
+  const meta = { slug: 'p', title: 'T', description: 'D', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  const count = (head, tag) => injectUploadedHtml(`<html><head>${head}</head>`, meta).split(tag).length - 1;
+  for (const [key, value] of [['name', 'robots'], ['name', 'viewport'], ['name', 'description'], ['property', 'og:title'], ['property', 'og:description'], ['property', 'og:type']]) {
+    const added = `<meta ${key}="${value}" content=`;
+    assert.equal(count('', added), 1, value);
+    for (const own of [
+      `<meta content="a > b" ${key}='${value}'>`,
+      `<meta content='a < b'${key}="${value}"/>`,
+      `<META\n content="<meta " ${key.toUpperCase()} = "${value.toUpperCase()}">`,
+      `<meta charset=utf-8><meta content=x ${key}="${value}">`,
+    ]) assert.equal(count(own, added), 0, own);
+    // Saying it is not being it.
+    for (const other of [`<meta content="${key}='${value}'">`, `<meta content=" ${key}='${value}'">`, `<meta data-${key}="${value}">`, `<metadata ${key}="${value}">`]) assert.equal(count(other, added), 1, other);
+  }
+});
+
 test('a page made to be slow to scan is not', () => {
   const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
   const n = 200_000;
-  for (const raw of ['<!--'.repeat(n), '<!--x>'.repeat(n), '<!---->'.repeat(n), '<html '.repeat(n), `<html ${'a="'.repeat(n)}`, `<html ${`a='"' `.repeat(n)}`, '<html>' + '<head '.repeat(n), ' '.repeat(n) + '<'.repeat(n)]) {
+  for (const raw of ['<!--'.repeat(n), '<!--x>'.repeat(n), '<!---->'.repeat(n), '<html '.repeat(n), `<html ${'a="'.repeat(n)}`, `<html ${`a='"' `.repeat(n)}`, '<html>' + '<head '.repeat(n), ' '.repeat(n) + '<'.repeat(n),
+    '<meta '.repeat(n), '<meta name='.repeat(n), `<meta ${'name '.repeat(n)}`, `<meta ${'name='.repeat(n)}>`, `<meta ${`name='"' `.repeat(n)}>`, `<meta ${'a="'.repeat(n)}`, `<meta name${' '.repeat(n)}>`, '<meta name="x">'.repeat(n), '<title'.repeat(n), '<!x'.repeat(n), `<html ${'lang '.repeat(n)}>`]) {
     const started = performance.now();
     injectUploadedHtml(raw, meta);
     assert.ok(performance.now() - started < 1000, raw.slice(0, 12));
