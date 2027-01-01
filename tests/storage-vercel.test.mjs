@@ -47,7 +47,7 @@ async function fakeBlob() {
       if (pathname === null) {
         // A listing, two blobs per page.
         const from = Number(url.searchParams.get('cursor') ?? 0);
-        const all = [...blobs].filter(([name]) => name.startsWith(url.searchParams.get('prefix') ?? '')).map(([name, blob]) => ({ url: `https://${STORE}.private.blob.vercel-storage.com/${name}`, downloadUrl: '', pathname: name, size: blob.data.length, uploadedAt: new Date(blob.uploadedAt ?? Date.now()).toISOString(), etag: blob.etag }));
+        const all = [...blobs].filter(([name]) => name.startsWith(url.searchParams.get('prefix') ?? '')).map(([name, blob]) => ({ url: `https://${STORE}.private.blob.vercel-storage.com/${name}`, downloadUrl: '', pathname: name, size: blob.data.length, uploadedAt: new Date(blob.uploadedAt).toISOString(), etag: blob.etag }));
         return json(res, 200, { blobs: all.slice(from, from + 2), hasMore: from + 2 < all.length, cursor: String(from + 2) });
       }
       counts.head++;
@@ -61,7 +61,7 @@ async function fakeBlob() {
         contentType: blob.contentType,
         contentDisposition: '',
         cacheControl: '',
-        uploadedAt: new Date().toISOString(),
+        uploadedAt: new Date(blob.uploadedAt).toISOString(),
         etag: blob.etag,
       });
     }
@@ -87,7 +87,7 @@ async function fakeBlob() {
       if (current && req.headers['x-allow-overwrite'] !== '1') {
         return json(res, 400, { error: { code: 'bad_request', message: 'This blob already exists' } });
       }
-      const blob = { data: body, contentType: req.headers['x-content-type'] || 'application/octet-stream', etag: etagOf(body) };
+      const blob = { data: body, contentType: req.headers['x-content-type'] || 'application/octet-stream', etag: etagOf(body), uploadedAt: Date.now() };
       blobs.set(pathname, blob);
       if (faults.loseNextPutAnswer) {
         faults.loseNextPutAnswer = false;
@@ -339,10 +339,10 @@ test('the sweep reads ages from the listing and deletes only the file it listed'
   const { listFiles } = storage;
   storage.listFiles = async () => {
     const files = await listFiles.call(storage);
-    await storage.putAsset('docs', 'again.txt', 'written since', 'text/plain');
+    await storage.putAsset('docs', 'again.txt', 'again.txt', 'text/plain'); // the same bytes, so the same ETag
     return files;
   };
-  assert.deepEqual(await sweepOrphans(storage, day), { prefixes: ['nadie'], files: ['docs/old.txt'] });
+  assert.deepEqual(await sweepOrphans(storage), { prefixes: ['nadie'], files: ['docs/old.txt'] });
   assert.deepEqual([...fake.blobs.keys()].sort(), ['docs/__meta.json', 'docs/again.txt', 'docs/named.txt', 'docs/recent.txt']);
 });
 

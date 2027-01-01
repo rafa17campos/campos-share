@@ -580,7 +580,7 @@ test('the sweep takes an upload never published only when all of it is old', asy
   put(storage, 'abandonada/__page.html', 2 * DAY);
   put(storage, 'en-curso/a.txt', 3 * DAY);
   put(storage, 'en-curso/b.txt', DAY / 2);
-  assert.deepEqual(await sweepOrphans(storage, DAY), { prefixes: ['abandonada'], files: [] });
+  assert.deepEqual(await sweepOrphans(storage), { prefixes: ['abandonada'], files: [] });
   assert.deepEqual([...storage.blobs.keys()], ['en-curso/a.txt', 'en-curso/b.txt']);
 });
 
@@ -595,52 +595,125 @@ test('the sweep takes from a share only old files that its record does not name'
   for (const name of ['__meta.json', '__page.html', '__db.json']) age(storage, `pagina/${name}`, 9 * DAY);
   put(storage, 'pagina/left.txt', 2 * DAY);
 
-  assert.deepEqual(await sweepOrphans(storage, DAY), { prefixes: [], files: ['docs/left.txt', 'docs/sub/left.txt', 'pagina/left.txt'] });
+  assert.deepEqual(await sweepOrphans(storage), { prefixes: [], files: ['docs/left.txt', 'docs/sub/left.txt', 'pagina/left.txt'] });
   assert.deepEqual([...storage.blobs.keys()].sort(), ['docs/__meta.json', 'docs/a.txt', 'docs/recent.txt', 'docs/sub/b.txt', 'pagina/__db.json', 'pagina/__meta.json', 'pagina/__page.html']);
-  assert.deepEqual(await sweepOrphans(storage, DAY), { prefixes: [], files: [] });
+  assert.deepEqual(await sweepOrphans(storage), { prefixes: [], files: [] });
 });
 
-test('the sweep keeps what is published or written while it runs', async () => {
-  // `meanwhile` runs once the files are listed.
-  const sweepDuring = async (storage, meanwhile) => {
-    const { listFiles } = storage;
-    storage.listFiles = async () => {
-      const files = await listFiles.call(storage);
-      await meanwhile();
-      return files;
-    };
-    return sweepOrphans(storage, DAY);
+const NOTHING = { prefixes: [], files: [] };
+const text = (name) => ({ name, contentType: 'text/plain' });
+const folderOf = (...names) => ({ title: 'T', lang: 'es', kind: 'generated', assets: names.map(text) });
+
+/** Runs `meanwhile` once, right before (or after) the first call of `method` that `when` picks. */
+function interrupt(storage, method, meanwhile, { when = () => true, after = false } = {}) {
+  const original = storage[method];
+  storage[method] = async (...args) => {
+    if (!when(...args)) return original.apply(storage, args);
+    storage[method] = original;
+    if (!after) await meanwhile();
+    const result = await original.apply(storage, args);
+    if (after) await meanwhile();
+    return result;
   };
-  const nothing = { prefixes: [], files: [] };
+}
 
-  // The upload is published.
-  let storage = new MemoryStorage();
-  put(storage, 'nueva/a.txt', 2 * DAY);
-  put(storage, 'nueva/b.txt', 2 * DAY);
-  const both = [{ name: 'a.txt', contentType: 'text/plain' }, { name: 'b.txt', contentType: 'text/plain' }];
-  assert.deepEqual(await sweepDuring(storage, () => createShare(storage, 'nueva', { title: 'T', lang: 'es', kind: 'generated', assets: both })), nothing);
-  assert.equal(storage.blobs.size, 3);
-
-  // The file joins its share, or is written again.
-  storage = new MemoryStorage();
+test('a file too old to be told from an abandoned one is not published, unless the record already names it', async () => {
+  const storage = new MemoryStorage();
   await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
-  put(storage, 'docs/joins.txt', 2 * DAY);
-  put(storage, 'docs/again.txt', 2 * DAY);
-  const swept = await sweepDuring(storage, async () => {
-    await appendAssets(storage, 'docs', [{ name: 'joins.txt', contentType: 'text/plain' }]);
-    await storage.putAsset('docs', 'again.txt', 'other bytes', 'text/plain');
-  });
-  assert.deepEqual(swept, nothing);
-  assert.equal(storage.blobs.size, 4);
+  age(storage, 'docs/a.txt', 30 * DAY);
+  put(storage, 'docs/late.txt', DAY - 30 * 60 * 1000);
+  put(storage, 'docs/in-time.txt', DAY - 90 * 60 * 1000);
+  put(storage, 'nueva/late.txt', DAY - 30 * 60 * 1000);
+  const before = await storage.readMeta('docs');
+  for (const refused of [
+    await appendAssets(storage, 'docs', [text('late.txt')]),
+    await replaceShare(storage, 'docs', folderOf('a.txt', 'late.txt')),
+    await createShare(storage, 'nueva', folderOf('late.txt')),
+  ]) {
+    assert.equal(refused.status, 400);
+    assert.match(refused.error, /late\.txt" was uploaded too long ago.*Upload it again/);
+  }
+  assert.equal((await storage.readMeta('docs')).etag, before.etag);
+  assert.equal(await storage.getMeta('nueva'), null);
 
-  // The record cannot be read, or has just gone: nothing is known about its files.
-  storage = new MemoryStorage();
+  assert.equal((await appendAssets(storage, 'docs', [text('in-time.txt')])).meta.assets.length, 2);
+  assert.equal((await replaceShare(storage, 'docs', folderOf('a.txt', 'in-time.txt'))).meta.assets.length, 2);
+  await storage.putAsset('docs', 'late.txt', 'docs/late.txt', 'text/plain');
+  assert.equal((await appendAssets(storage, 'docs', [text('late.txt')])).meta.assets.length, 3, 'uploaded again with the same bytes');
+});
+
+test('a sweep never takes a file that is being published', async () => {
+  const servable = async (storage, slug) => {
+    for (const { name } of (await storage.getMeta(slug))?.assets ?? []) assert.ok(storage.blobs.has(`${slug}/${name}`), `${slug}/${name}`);
+  };
+  // The sweep runs whole between the moment a publication finds its file and the moment it saves.
+  const publications = {
+    append: (storage) => appendAssets(storage, 'docs', [text('b.txt')]),
+    replace: (storage) => replaceShare(storage, 'docs', folderOf('a.txt', 'b.txt')),
+    create: (storage) => createShare(storage, 'nueva', folderOf('b.txt')),
+  };
+  for (const [how, publish] of Object.entries(publications)) {
+    for (const ms of [DAY - 90 * 60 * 1000, DAY - 30 * 60 * 1000, 2 * DAY]) {
+      const storage = new MemoryStorage();
+      await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+      for (const slug of ['docs', 'nueva']) put(storage, `${slug}/b.txt`, ms);
+      const { saveMeta } = storage;
+      let swept;
+      storage.saveMeta = async (...args) => {
+        swept ??= await sweepOrphans(storage);
+        return saveMeta.apply(storage, args);
+      };
+      await publish(storage);
+      await servable(storage, 'docs');
+      await servable(storage, 'nueva');
+      assert.ok(swept === undefined || ms < DAY, `${how} ${ms}`);
+    }
+  }
+
+  // The same bytes are uploaded again and published, at each point of the sweep before it deletes.
+  for (const method of ['listFiles', 'getMeta', 'headAsset']) {
+    for (const hasRecord of [true, false]) {
+      const storage = new MemoryStorage();
+      if (hasRecord) await seed(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+      put(storage, 'docs/b.txt', 2 * DAY);
+      interrupt(storage, method, async () => {
+        await storage.putAsset('docs', 'b.txt', 'docs/b.txt', 'text/plain');
+        const published = hasRecord ? await appendAssets(storage, 'docs', [text('b.txt')]) : await createShare(storage, 'docs', folderOf('b.txt'));
+        assert.ok(!('error' in published), JSON.stringify(published));
+      }, { after: method === 'listFiles' });
+      assert.deepEqual(await sweepOrphans(storage), NOTHING, `${method} ${hasRecord}`);
+      await servable(storage, 'docs');
+    }
+  }
+});
+
+test('the sweep keeps the files of a record it cannot read, or that has just gone', async () => {
+  const storage = new MemoryStorage();
   put(storage, 'rota/__meta.json', 2 * DAY, 'not json');
   put(storage, 'rota/a.txt', 2 * DAY);
   put(storage, 'ida/__meta.json', 2 * DAY, '{"assets":[]}');
   put(storage, 'ida/a.txt', 2 * DAY);
-  assert.deepEqual(await sweepDuring(storage, () => storage.blobs.delete('ida/__meta.json')), nothing);
+  interrupt(storage, 'listFiles', () => storage.blobs.delete('ida/__meta.json'), { after: true });
+  assert.deepEqual(await sweepOrphans(storage), NOTHING);
   assert.ok(storage.blobs.has('rota/a.txt') && storage.blobs.has('ida/a.txt'));
+});
+
+test('the sweep reads a record once, and once more per file it deletes', async () => {
+  const storage = new MemoryStorage();
+  const names = Array.from({ length: 50 }, (_, i) => `${i}.txt`);
+  await seed(storage, 'sana', names.map((name) => [name, name, 'text/plain']));
+  await seed(storage, 'sucia', names.map((name) => [name, name, 'text/plain']));
+  await seed(storage, 'nueva', [['a.txt', 'a', 'text/plain']]);
+  for (const path of storage.blobs.keys()) if (!path.startsWith('nueva/')) age(storage, path, 9 * DAY);
+  for (const name of ['x.txt', 'y.txt']) put(storage, `sucia/${name}`, 2 * DAY);
+  const reads = [];
+  const heads = [];
+  const { getMeta, headAsset } = storage;
+  storage.getMeta = (slug) => (reads.push(slug), getMeta.call(storage, slug));
+  storage.headAsset = (slug, name) => (heads.push(`${slug}/${name}`), headAsset.call(storage, slug, name));
+  assert.deepEqual(await sweepOrphans(storage), { prefixes: [], files: ['sucia/x.txt', 'sucia/y.txt'] });
+  assert.deepEqual(reads, ['sana', 'sucia', 'sucia', 'sucia']);
+  assert.deepEqual(heads, ['sucia/x.txt', 'sucia/y.txt']);
 });
 
 /* ------------------------------------------------------------------------------------------ */

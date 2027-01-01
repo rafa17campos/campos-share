@@ -617,15 +617,20 @@ test('Orphan Sweep endpoint: POST /api/shares/orphans', async () => {
     uploadedAt: oldDate,
   });
 
+  // One hour short of the age: somebody may still be about to publish it.
+  const recent = { data: Buffer.from('x'), contentType: 'image/png', uploadedAt: new Date(Date.now() - 23 * 60 * 60 * 1000) };
+  storage.blobs.set('recent-slug/lost-file.png', recent);
+  storage.blobs.set('shared/a.png', { ...recent, uploadedAt: oldDate });
+  storage.blobs.set('shared/left.png', { ...recent, uploadedAt: oldDate });
+  storage.blobs.set('shared/recent.png', recent);
+  await storage.saveMeta('shared', { slug: 'shared', title: 'S', lang: 'es', createdAt: oldDate.toISOString(), kind: 'generated', assets: [{ name: 'a.png', originalName: 'a.png', contentType: 'image/png', sizeBytes: 1 }] });
+
+  assert.equal((await handleSweepOrphans(createApiRequest('https://share.example.invalid/api/shares/orphans', 'POST', null, null))).status, 401);
   const sweepReq = createApiRequest('https://share.example.invalid/api/shares/orphans', 'POST');
   const sweepRes = await handleSweepOrphans(sweepReq);
   assert.equal(sweepRes.status, 200);
-  const sweepJson = await sweepRes.json();
-  assert.equal(sweepJson.count, 1);
-  assert.equal(sweepJson.sweptPrefixes[0], 'orphan-slug');
-
-  // Verify blob was removed
-  assert.equal(storage.blobs.has('orphan-slug/lost-file.png'), false);
+  assert.deepEqual(await sweepRes.json(), { sweptPrefixes: ['orphan-slug'], count: 1, sweptFiles: ['shared/left.png'] });
+  assert.deepEqual([...storage.blobs.keys()].sort(), ['recent-slug/lost-file.png', 'shared/__meta.json', 'shared/a.png', 'shared/recent.png']);
 });
 
 test('Canonical URLs are immune to Host header spoofing', async () => {

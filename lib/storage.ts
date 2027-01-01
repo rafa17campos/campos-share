@@ -107,6 +107,8 @@ export interface AssetHead {
   size: number;
   contentType: string;
   etag: string;
+  /** Epoch ms of its last write, even one of the same bytes, which leaves the ETag as it was. */
+  uploadedAt: number;
 }
 
 /**
@@ -303,10 +305,10 @@ export class VercelBlobStorage implements StorageProvider {
     return data ? { data, etag: first as string } : null;
   }
 
-  private async headPath(pathname: string): Promise<{ size: number; contentType: string; etag: string } | null> {
+  private async headPath(pathname: string): Promise<Omit<AssetHead, 'exists'> | null> {
     try {
       const result = await head(pathname, { token: this.token });
-      return { size: result.size, contentType: result.contentType, etag: result.etag };
+      return { size: result.size, contentType: result.contentType, etag: result.etag, uploadedAt: new Date(result.uploadedAt).getTime() };
     } catch (err: unknown) {
       if (isNotFound(err)) return null;
       throw err;
@@ -724,6 +726,7 @@ export class MemoryStorage implements StorageProvider {
       size: entry.data.length,
       contentType: entry.contentType,
       etag: memoryEtag(entry.data),
+      uploadedAt: entry.uploadedAt.getTime(),
     };
   }
 

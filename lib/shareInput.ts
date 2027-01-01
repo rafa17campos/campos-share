@@ -12,6 +12,7 @@
 
 import {
   isReservedAssetName,
+  type AssetHead,
   type ShareAsset,
   type StorageProvider,
 } from './storage.ts';
@@ -33,6 +34,19 @@ export type ShareInputBody = {
 
 /** Shortest password a share can be given. One set before this rule keeps opening its share. */
 export const MIN_PASSWORD_LENGTH = 8;
+
+const HOUR_MS = 60 * 60 * 1000;
+
+/** How old a file that no record names has to be for `sweepOrphans` to delete it. */
+export const SWEEP_AGE_MS = 24 * HOUR_MS;
+
+/**
+ * How old such a file may be and still be published. The sweep cannot see a publication under way,
+ * which has found its file and not written its record yet, and publishing leaves no mark on the file.
+ * So what can be swept can no longer be published: the hour in between is far more than a request
+ * lives. Uploading the file again makes it new, also when its bytes are the same.
+ */
+export const PUBLISHABLE_AGE_MS = SWEEP_AGE_MS - HOUR_MS;
 
 export const SHA256_HEX = /^[0-9a-f]{64}$/;
 
@@ -162,10 +176,32 @@ export function rejectContentType(contentType: string): ShareInputRejection | nu
   return { error: `"${contentType}" is not a content type. Send a single "type/subtype", with parameters if needed`, status: 400 };
 }
 
+/** The stored file a share is about to name, or why it cannot. `known` are the files its record already names. */
+export async function findUpload(
+  storage: StorageProvider,
+  slug: string,
+  name: string,
+  known: ShareAsset[]
+): Promise<AssetHead | ShareInputRejection> {
+  const head = await storage.headAsset(slug, name);
+  if (!head || !head.exists) {
+    return { error: `Declared asset "${name}" does not exist in storage under prefix "${slug}/"`, status: 400 };
+  }
+  if (Date.now() - head.uploadedAt > PUBLISHABLE_AGE_MS && !known.some((a) => a.name === name)) {
+    return {
+      error: `"${slug}/${name}" was uploaded too long ago to be published. Upload it again, with "overwrite": true, or under another name`,
+      status: 400,
+    };
+  }
+  return head;
+}
+
+/** `known` are the files the share's record already names, for a replacement. */
 export async function validateShareInput(
   slug: string,
   body: ShareInputBody,
-  storage: StorageProvider
+  storage: StorageProvider,
+  known: ShareAsset[] = []
 ): Promise<ShareInputRejection | ShareInputAccepted> {
   const { title, description, lang, kind, html, assets } = body;
 
@@ -240,13 +276,8 @@ export async function validateShareInput(
     names.add(asset.name);
     const sha256 = readSha256(asset.sha256);
     if (typeof sha256 === 'object') return sha256;
-    const head = await storage.headAsset(slug, asset.name);
-    if (!head || !head.exists) {
-      return {
-        error: `Declared asset "${asset.name}" does not exist in storage under prefix "${slug}/"`,
-        status: 400,
-      };
-    }
+    const head = await findUpload(storage, slug, asset.name, known);
+    if (isRejection(head)) return head;
     resolved.push({
       name: asset.name,
       originalName: asset.originalName || asset.name,

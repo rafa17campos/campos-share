@@ -18,8 +18,7 @@ export async function POST(request: Request) {
     });
   }
 
-  // Only what is older than 24 hours (86,400,000 ms)
-  const swept = await sweepOrphans(getStorage(), 24 * 60 * 60 * 1000);
+  const swept = await sweepOrphans(getStorage());
 
   return new Response(
     JSON.stringify({

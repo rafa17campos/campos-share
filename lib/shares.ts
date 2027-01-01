@@ -27,6 +27,8 @@ import { backoffBeforeRetry } from './conflictRetry.ts';
 import { getBaseUrl, getMaxFileMb } from './config.ts';
 import {
   SLUG_REGEX,
+  SWEEP_AGE_MS,
+  findUpload,
   hasExpired,
   isRejection,
   isValidAssetName,
@@ -466,7 +468,7 @@ export async function replaceShare(
     }
     const { title, description, lang } = existing;
     const input = options.asPagePatch ? { title, description, lang, ...body, kind: 'uploaded' } : body;
-    const validated = await validateShareInput(slug, input, storage);
+    const validated = await validateShareInput(slug, input, storage, existing.assets);
     if (isRejection(validated)) return validated;
     const reserved = rejectNewFile(validated.assets, existing.assets);
     if (reserved) return reserved;
@@ -601,13 +603,8 @@ export async function appendAssets(
     if (reserved) return reserved;
     const resolved: ShareAsset[] = [];
     for (const f of additions) {
-      const head = await storage.headAsset(slug, f.name);
-      if (!head || !head.exists) {
-        return {
-          error: `Declared asset "${f.name}" does not exist in storage under prefix "${slug}/"`,
-          status: 400,
-        };
-      }
+      const head = await findUpload(storage, slug, f.name, []);
+      if (isRejection(head)) return head;
       const sha256 = readSha256(f.sha256) as string | undefined;
       resolved.push({
         name: f.name,
@@ -766,31 +763,44 @@ export type SweepResult = {
   files: string[];
 };
 
+/** Whether the record, or the lack of one, leaves a stored file to nobody. */
+function isOrphan(meta: ShareMeta | null, name: string): boolean {
+  if (!meta) return true;
+  return !isReservedAssetName(name) && !meta.assets.some((a) => a.name === name);
+}
+
 /**
  * Deletes what was uploaded and never published: everything under a prefix without a record, once
- * its newest file is older than `olderThanMs`, and the files older than that in a share whose record
+ * its newest file is older than SWEEP_AGE_MS, and the files older than that in a share whose record
  * does not name them. A share's own blobs (its record, page and database) are never touched.
  *
- * The record is read again right before each deletion, and a file is deleted only while it is the
- * one that was listed, so publishing or overwriting a file while this runs keeps it.
+ * What is deleted can no longer be published (see PUBLISHABLE_AGE_MS), so the record, read again
+ * right before, names it if it ever will. The one way back is to upload it again, and its age, also
+ * read again, tells. Between that and the deletion there are two requests to the store; an upload
+ * that lands there with the same bytes is lost, and publishing it then says that it does not exist.
  */
-export async function sweepOrphans(storage: StorageProvider, olderThanMs: number): Promise<SweepResult> {
-  const cutoff = Date.now() - olderThanMs;
+export async function sweepOrphans(storage: StorageProvider): Promise<SweepResult> {
+  const cutoff = Date.now() - SWEEP_AGE_MS;
   const bySlug = Map.groupBy(await storage.listFiles(), (f) => f.slug);
   const prefixes = new Set<string>();
   const files: string[] = [];
+  // A record that cannot be read says nothing about its files, so they stay.
+  const recordOf = (slug: string) => storage.getMeta(slug).catch(() => undefined);
   for (const [slug, listed] of bySlug) {
     const hadRecord = listed.some((f) => f.name === '__meta.json');
     // An upload still going on keeps the files it brought earlier.
     if (!hadRecord && listed.some((f) => f.uploadedAt >= cutoff)) continue;
-    for (const file of listed) {
-      if (file.uploadedAt >= cutoff || (hadRecord && isReservedAssetName(file.name))) continue;
-      // A record that cannot be read says nothing about its files, so they stay.
-      const meta = await storage.getMeta(slug).catch(() => undefined);
+    const old = listed.filter((f) => f.uploadedAt < cutoff && f.name !== '__meta.json');
+    if (old.length === 0) continue;
+    const listedFor = hadRecord ? await recordOf(slug) : null;
+    if (listedFor === undefined) continue;
+    for (const { name, etag } of old.filter((f) => isOrphan(listedFor, f.name))) {
+      const head = await storage.headAsset(slug, name);
+      if (!head || head.uploadedAt >= cutoff) continue;
+      const meta = await recordOf(slug);
       if (meta === undefined || Boolean(meta) !== hadRecord) break;
-      if (meta?.assets.some((a) => a.name === file.name)) continue;
-      if (!(await storage.deleteAssetAt(slug, file.name, file.etag))) continue;
-      if (hadRecord) files.push(`${slug}/${file.name}`);
+      if (!isOrphan(meta, name) || !(await storage.deleteAssetAt(slug, name, etag))) continue;
+      if (hadRecord) files.push(`${slug}/${name}`);
       else prefixes.add(slug);
     }
   }
