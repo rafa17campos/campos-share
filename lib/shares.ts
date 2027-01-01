@@ -194,6 +194,8 @@ export type ShareWriteResult = {
   created: boolean;
   /** For a replaced page, the version of the document just written, from `contentVersion`. */
   pageVersion?: string;
+  /** The `rev` the record got in this write. */
+  rev?: string;
 };
 
 export function sha256Hex(data: Buffer | Uint8Array | string): string {
@@ -263,8 +265,8 @@ async function mutateShare(
     const next = await change(current.meta);
     if (isRejection(next)) return next;
     try {
-      await storage.saveMeta(slug, next, { ifMatch: current.etag });
-      return { meta: next, created: false };
+      const rev = await storage.saveMeta(slug, next, { ifMatch: current.etag });
+      return { meta: next, created: false, rev };
     } catch (err) {
       if (!(err instanceof MetaConflictError) || attempt >= MUTATION_ATTEMPTS) throw err;
       await backoffBeforeRetry(attempt);
@@ -376,12 +378,43 @@ export async function createShare(
   return { meta, created: true };
 }
 
+type Protection = Pick<ShareMeta, 'passwordHash' | 'expiresAt'>;
+
+/** The one of two expiries that comes first. A stored date that will not parse is already expired. */
+function earlierExpiry(stored: string | null | undefined, asked: string | null | undefined): string | null | undefined {
+  if (!asked) return stored;
+  if (!stored) return asked;
+  return new Date(asked).getTime() < new Date(stored).getTime() ? asked : stored;
+}
+
+/**
+ * Takes back the protection a refused replacement had put in the record. If somebody wrote the
+ * record since, they may have kept the password it found there, which its salted hash identifies;
+ * the same expiry may be one they asked for, so that one stays.
+ */
+async function restoreProtection(
+  storage: StorageProvider,
+  slug: string,
+  { before, after, rev }: { before: Protection; after: Protection; rev?: string }
+): Promise<void> {
+  await mutateShare(storage, slug, async (meta) => ({
+    ...meta,
+    passwordHash: meta.passwordHash === after.passwordHash ? before.passwordHash : meta.passwordHash,
+    expiresAt: meta.rev === rev ? before.expiresAt : meta.expiresAt,
+  }));
+}
+
 /**
  * Replaces the metadata and asset set of an existing share, pruning the blobs that are no longer
  * named. Fields absent from `body` for expiry and password keep their stored value. A share whose
  * expiry has passed is refused unless `body` restates `expiresAt`: the expiry is an access control,
  * so a replace never drops it unasked, and keeping it would republish content nobody can reach. The
  * record is written before anything is pruned, so a write that loses the race deletes nothing.
+ *
+ * A page and its record are two writes, and neither document may be served under less protection
+ * than it was given. So a password or an earlier expiry reaches the record before the new page is
+ * stored, and the removal of a password or a later expiry reaches it after. A replacement that is
+ * then refused puts the protection back as it was; one that fails halfway leaves the stricter one.
  */
 export async function replaceShare(
   storage: StorageProvider,
@@ -393,7 +426,13 @@ export async function replaceShare(
   // Our own page write, so a retry after a record conflict is conditional on it, not on the version read.
   let pageWritten: string | undefined;
   let databaseTurnedOn = false;
-  const result = await mutateShare(storage, slug, async (existing) => {
+  // Hashed once: a second pass recognises the password the first one put in the record.
+  let newHash: string | undefined;
+  // What the record said before this replacement tightened it, and what it was given.
+  let tightening: Protection | undefined;
+  let tightened: { before: Protection; after: Protection; rev?: string } | undefined;
+  const pass = () => mutateShare(storage, slug, async (existing) => {
+    tightening = undefined;
     if (options.asPagePatch && existing.kind !== 'uploaded') {
       return { error: `Share "${slug}" is a folder, not a page`, status: 409, code: 'wrong-kind' };
     }
@@ -409,12 +448,8 @@ export async function replaceShare(
       };
     }
 
-    const keep = new Set(validated.assets.map((a) => a.name));
-    obsolete = existing.assets.filter((a) => !keep.has(a.name)).map((a) => `${slug}/${a.name}`);
-    if (existing.kind === 'uploaded' && validated.kind !== 'uploaded') {
-      // A folder has no page and no database: both go with the page they belonged to.
-      obsolete.push(`${slug}/${PAGE_ASSET_NAME}`, `${slug}/${PAGE_DB_ASSET_NAME}`);
-    }
+    if (validated.password) newHash ??= await hashPassword(validated.password);
+    const passwordHash = validated.password === undefined ? existing.passwordHash : validated.password ? newHash : null;
 
     if (validated.kind === 'uploaded' && validated.html) {
       let ifMatch: string | undefined;
@@ -427,6 +462,16 @@ export async function replaceShare(
           ifMatch = current;
         }
       }
+      if (existing.kind === 'uploaded') {
+        const strict = {
+          passwordHash: passwordHash || existing.passwordHash,
+          expiresAt: earlierExpiry(existing.expiresAt, validated.expiresAt),
+        };
+        if (strict.passwordHash !== existing.passwordHash || strict.expiresAt !== existing.expiresAt) {
+          tightening = { passwordHash: existing.passwordHash, expiresAt: existing.expiresAt };
+          return { ...existing, ...strict };
+        }
+      }
       try {
         const written = await storage.putAsset(slug, PAGE_ASSET_NAME, validated.html, 'text/html; charset=utf-8', { ifMatch });
         pageWritten = written.etag;
@@ -436,9 +481,11 @@ export async function replaceShare(
       }
     }
 
-    let passwordHash = existing.passwordHash;
-    if (validated.password !== undefined) {
-      passwordHash = validated.password ? await hashPassword(validated.password) : null;
+    const keep = new Set(validated.assets.map((a) => a.name));
+    obsolete = existing.assets.filter((a) => !keep.has(a.name)).map((a) => `${slug}/${a.name}`);
+    if (existing.kind === 'uploaded' && validated.kind !== 'uploaded') {
+      // A folder has no page and no database: both go with the page they belonged to.
+      obsolete.push(`${slug}/${PAGE_ASSET_NAME}`, `${slug}/${PAGE_DB_ASSET_NAME}`);
     }
 
     // Turning the database off keeps its data; only deleting the page (or making it a folder) removes it.
@@ -459,7 +506,18 @@ export async function replaceShare(
       ...(database ? { database: true } : {}),
     };
   });
-  if (isRejection(result)) return result;
+  let result = await pass();
+  // Another pass stores the page. It tightens again if somebody loosened the record in between.
+  for (let attempt = 1; tightening && !isRejection(result); attempt++) {
+    if (attempt >= MUTATION_ATTEMPTS) throw new MetaConflictError(slug);
+    tightened = { before: tightening, after: result.meta, rev: result.rev };
+    result = await pass();
+  }
+  if (isRejection(result)) {
+    // If this fails too, the record is left stricter than it was, never looser.
+    if (tightened) await restoreProtection(storage, slug, tightened).catch(() => undefined);
+    return result;
+  }
   if (obsolete.length > 0) {
     await storage.deleteBlobs(obsolete);
   }

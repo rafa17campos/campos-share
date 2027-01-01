@@ -7,7 +7,8 @@ process.env.SHARE_COOKIE_SECRET = 'cookie-secret-test-abc123';
 process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 
 import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
-import { appendAssets, removeAsset, replaceAssetContent, replaceShare, syncAssetFromStorage } from '../lib/shares.ts';
+import { verifyPassword } from '../lib/auth.ts';
+import { appendAssets, createShare, removeAsset, replaceAssetContent, replaceShare, syncAssetFromStorage } from '../lib/shares.ts';
 import { POST as handleAddAssets } from '../app/api/shares/[slug]/assets/route.ts';
 import { PUT as handleSyncAsset, DELETE as handleRemoveAsset } from '../app/api/shares/[slug]/assets/[...name]/route.ts';
 
@@ -341,4 +342,118 @@ test('DELETE /api/shares/{slug}/assets/{name} removes one file and unpublishes o
   assert.equal(unknown.status, 404);
   const unauth = await handleRemoveAsset(apiRequest('/api/shares/docs/assets/b.txt', 'DELETE', undefined, null), params('docs', 'b.txt'));
   assert.equal(unauth.status, 401);
+});
+
+/* ------------------------------------------------------------------------------------------ */
+/* Replacing a page and its protection                                                         */
+/* ------------------------------------------------------------------------------------------ */
+
+const SOON = '2099-01-01T00:00:00.000Z';
+const LATER = '2099-06-01T00:00:00.000Z';
+const pageBody = (html, extra = {}) => ({ title: 'T', lang: 'es', kind: 'uploaded', html, ...extra });
+
+/** A storage that notes what the record said every time a page was about to be stored. */
+class Watched extends MemoryStorage {
+  seen = [];
+  async putAsset(...args) {
+    if (args[1] === '__page.html') {
+      this.seen.push(await this.getMeta(args[0]));
+      await this.beforePage?.();
+    }
+    return super.putAsset(...args);
+  }
+}
+
+async function watchedPage(extra) {
+  const storage = new Watched();
+  assert.ok((await createShare(storage, 'pagina', pageBody('<p>old</p>', extra))).created);
+  storage.seen = [];
+  return storage;
+}
+
+test('a page is never stored under less protection than it is given, nor the old one left with less than it had', async () => {
+  // Setting a password and an expiry: both are in the record before the page is.
+  let storage = await watchedPage();
+  let result = await replaceShare(storage, 'pagina', pageBody('<p>new</p>', { password: 'a new password', expiresAt: SOON }));
+  assert.equal(storage.seen.length, 1);
+  assert.ok(await verifyPassword('a new password', storage.seen[0].passwordHash));
+  assert.equal(storage.seen[0].expiresAt, SOON);
+  assert.equal(result.meta.passwordHash, storage.seen[0].passwordHash);
+
+  // Removing both: the old ones still hold while the page is stored, and are gone afterwards.
+  storage = await watchedPage({ password: 'the old password', expiresAt: SOON });
+  result = await replaceShare(storage, 'pagina', pageBody('<p>new</p>', { password: null, expiresAt: null }));
+  assert.ok(await verifyPassword('the old password', storage.seen[0].passwordHash));
+  assert.equal(storage.seen[0].expiresAt, SOON);
+  assert.equal(result.meta.passwordHash, null);
+  assert.equal(result.meta.expiresAt, null);
+
+  // One of each: the new password goes first, the later expiry last.
+  storage = await watchedPage({ expiresAt: SOON });
+  result = await replaceShare(storage, 'pagina', pageBody('<p>new</p>', { password: 'a new password', expiresAt: LATER }));
+  assert.ok(await verifyPassword('a new password', storage.seen[0].passwordHash));
+  assert.equal(storage.seen[0].expiresAt, SOON);
+  const stored = await storage.getMeta('pagina');
+  assert.equal(stored.expiresAt, LATER);
+  assert.ok(await verifyPassword('a new password', stored.passwordHash));
+
+  // A replacement that says nothing about them writes the record once.
+  storage = await watchedPage({ password: 'the old password', expiresAt: SOON });
+  let saves = 0;
+  const { saveMeta } = storage;
+  storage.saveMeta = (...args) => ((saves += 1), saveMeta.apply(storage, args));
+  await replaceShare(storage, 'pagina', pageBody('<p>new</p>'));
+  assert.equal(saves, 1);
+});
+
+test('a refused replacement leaves the protection of the page as it was', async () => {
+  const body = pageBody('<p>mine</p>', { password: 'a new password', expiresAt: SOON });
+  const htmlOf = async (storage) => new Response((await storage.getAsset('pagina', '__page.html')).stream).text();
+  const versionOf = async (storage) => (await storage.headAsset('pagina', '__page.html')).etag;
+
+  // Already stale: nothing is written at all.
+  let storage = await watchedPage();
+  const before = await storage.readMeta('pagina');
+  assert.equal((await replaceShare(storage, 'pagina', body, { ifVersion: 'older' })).status, 412);
+  assert.equal((await storage.readMeta('pagina')).etag, before.etag);
+
+  // The page changes right before it is replaced, once the record is already protected.
+  storage = await watchedPage({ expiresAt: LATER });
+  storage.beforePage = () => MemoryStorage.prototype.putAsset.call(storage, 'pagina', '__page.html', '<p>theirs</p>', 'text/html');
+  assert.equal((await replaceShare(storage, 'pagina', body, { ifVersion: await versionOf(storage) })).status, 412);
+  let now = await storage.getMeta('pagina');
+  assert.equal(now.passwordHash, null);
+  assert.equal(now.expiresAt, LATER);
+  assert.equal(await htmlOf(storage), '<p>theirs</p>');
+
+  // The same, by a replacement that also kept the password it found in the record.
+  storage = await watchedPage();
+  storage.beforePage = async () => {
+    storage.beforePage = undefined;
+    assert.equal((await replaceShare(storage, 'pagina', pageBody('<p>theirs</p>', { title: 'Theirs' }))).meta.title, 'Theirs');
+  };
+  assert.equal((await replaceShare(storage, 'pagina', body, { ifVersion: await versionOf(storage) })).status, 412);
+  now = await storage.getMeta('pagina');
+  assert.equal(now.title, 'Theirs');
+  assert.equal(now.passwordHash, null);
+});
+
+test('a replacement that protects the page holds against one that opens it meanwhile', async () => {
+  const storage = await watchedPage();
+  storage.beforePage = async () => {
+    storage.beforePage = undefined;
+    await replaceShare(storage, 'pagina', pageBody('<p>open</p>', { password: null }));
+  };
+  const result = await replaceShare(storage, 'pagina', pageBody('<p>private</p>', { password: 'a new password' }));
+  assert.ok(await verifyPassword('a new password', result.meta.passwordHash));
+  assert.equal((await storage.getMeta('pagina')).passwordHash, result.meta.passwordHash);
+});
+
+test('a page that could not be stored is left with the stricter protection', async () => {
+  const storage = await watchedPage();
+  storage.beforePage = () => {
+    throw new Error('store down');
+  };
+  await assert.rejects(replaceShare(storage, 'pagina', pageBody('<p>new</p>', { password: 'a new password' })), /store down/);
+  assert.ok(await verifyPassword('a new password', (await storage.getMeta('pagina')).passwordHash));
 });
