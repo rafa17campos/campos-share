@@ -1,9 +1,10 @@
-// Names, types and sizes of what gets uploaded. The naming rules are the service's: see SLUG_REGEX
-// and isValidAssetName in lib/.
+// Names, types and sizes of what gets uploaded. The rules are the service's: see SLUG_REGEX,
+// isValidAssetName and MIN_PASSWORD_LENGTH in lib/.
 
 /** A page travels inside a request body, which the platform cuts at 4.5 MB. */
 export const MAX_PAGE_BYTES = 4 * 1024 * 1024;
 export const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+export const MIN_PASSWORD_LENGTH = 8;
 
 const TYPES = {
   csv: 'text/csv',

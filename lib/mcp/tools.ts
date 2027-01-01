@@ -12,7 +12,7 @@
 import crypto from 'node:crypto';
 import type { AuthInfo, CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { ASSET_NAME_RULE, rejectContentType } from '../shareInput.ts';
+import { ASSET_NAME_RULE, MIN_PASSWORD_LENGTH, rejectContentType } from '../shareInput.ts';
 import { AssetConflictError, type ShareMeta, type StorageProvider } from '../storage.ts';
 import {
   appendAssets,
@@ -166,8 +166,6 @@ function readHtml(html: string): string | CallToolResult {
   return html;
 }
 
-const MIN_PAGE_PASSWORD_LENGTH = 8;
-
 /** The expiry a page tool was given, trimmed, with "" meaning none; or the tool error explaining why it cannot be used. */
 function readExpiresArg(raw: string | undefined, emptyMeans: string): string | undefined | CallToolResult {
   if (raw === undefined) return undefined;
@@ -189,8 +187,8 @@ function readPasswordArg(raw: string | undefined, emptyMeans: string): string | 
   if (raw.trim() !== raw) {
     return fail(`"password" starts or ends with whitespace, which a visitor would not type. Send it without it, or ${emptyMeans}.`);
   }
-  if (raw.length < MIN_PAGE_PASSWORD_LENGTH) {
-    return fail(`"password" is shorter than ${MIN_PAGE_PASSWORD_LENGTH} characters. Send a longer one, or ${emptyMeans}.`);
+  if (raw.length < MIN_PASSWORD_LENGTH) {
+    return fail(`"password" is shorter than ${MIN_PASSWORD_LENGTH} characters. Send a longer one, or ${emptyMeans}.`);
   }
   return raw;
 }
@@ -736,7 +734,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             .max(200)
             .optional()
             .describe(
-              `Password visitors must enter to open the page, at least ${MIN_PAGE_PASSWORD_LENGTH} characters with no leading or ` +
+              `Password visitors must enter to open the page, at least ${MIN_PASSWORD_LENGTH} characters with no leading or ` +
                 'trailing whitespace. Omit it, or send an empty string, for a page anyone with the URL can open.'
             ),
           expires_at: z
@@ -863,7 +861,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             .max(200)
             .optional()
             .describe(
-              `New password visitors must enter to open the page, at least ${MIN_PAGE_PASSWORD_LENGTH} characters with no ` +
+              `New password visitors must enter to open the page, at least ${MIN_PASSWORD_LENGTH} characters with no ` +
                 'leading or trailing whitespace; an empty string removes the password. Defaults to the ' +
                 'one the page already has.'
             ),

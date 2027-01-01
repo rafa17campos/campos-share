@@ -96,6 +96,7 @@ Creates a share record after assets have been uploaded to Blob.
     "password": null
   }
   ```
+  * `password` needs at least 8 characters. One set before this rule keeps working until it is changed.
   * For `kind: "uploaded"`, set `html` to the inline HTML string and omit assets.
   * For `kind: "uploaded"`, `"database": true` gives the page a shared database (section 11). A folder cannot have one (`400`). On `PUT /api/shares/{slug}`, omitting `database` keeps the stored value; `false` turns it off and keeps the data; turning a page into a folder deletes it.
 * **Response (`201 Created`)**:
@@ -130,6 +131,7 @@ Retrieves full share record and asset URLs.
 ### 5. `PUT /api/shares/{slug}`
 Replaces metadata and asset set for an existing share, pruning obsolete blobs.
 * **Request**: Same payload as `POST /api/shares`. Assets uploaded beforehand via `POST /api/uploads`. Omitting `expiresAt` or `password` keeps the stored value.
+  * For a page, a password or an earlier expiry is stored before the new document, and the removal of a password or a later expiry after it.
 * **Response (`200 OK`)**: Updated share record.
 * **Response (`409 Conflict`)**: The share has expired and the request omits `expiresAt`. Send a new date, or `null` to remove the expiry; a replace never drops an expiry unasked.
 

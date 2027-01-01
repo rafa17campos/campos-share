@@ -2,8 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { assetName, contentTypeOf, decodeHtml, slugify } from '../public/admin/files.js';
+import { MIN_PASSWORD_LENGTH as PANEL_MIN_PASSWORD_LENGTH, assetName, contentTypeOf, decodeHtml, slugify } from '../public/admin/files.js';
 import { isValidAssetName } from '../lib/shares.ts';
+import { MIN_PASSWORD_LENGTH } from '../lib/shareInput.ts';
 
 globalThis.document ??= { documentElement: {} }; // messages.js sets the page's language when it loads
 const { MESSAGES } = await import('../public/admin/messages.js');
@@ -42,6 +43,11 @@ test('a page is read in the encoding it was saved in', () => {
   for (const [what, bytes] of Object.entries(cases)) assert.match(decodeHtml(asBuffer(bytes)), /<p>año<\/p>/, what);
   const cyrillic = Buffer.concat([Buffer.from('<meta charset=windows-1251>'), Buffer.from([0xcf, 0xf0])]);
   assert.match(decodeHtml(asBuffer(cyrillic)), /Пр$/);
+});
+
+test('the panel asks for the same password length as the service', () => {
+  assert.equal(PANEL_MIN_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH);
+  for (const { errors } of Object.values(MESSAGES)) assert.ok(errors['password-short'].includes(String(MIN_PASSWORD_LENGTH)));
 });
 
 test('both languages have every text, and every code the server sends has one', () => {

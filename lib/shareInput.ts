@@ -31,6 +31,9 @@ export type ShareInputBody = {
   assets?: Array<{ name?: string; originalName?: string; contentType?: string; sha256?: string }>;
 };
 
+/** Shortest password a share can be given. One set before this rule keeps opening its share. */
+export const MIN_PASSWORD_LENGTH = 8;
+
 export const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 /** A declared digest, normalised; undefined when absent; a rejection when malformed. */
@@ -46,7 +49,7 @@ export type ShareInputRejection = {
   error: string;
   status: number;
   /** Names the reason for a caller that words it itself (the panel). `/api` and MCP answer with `error`. */
-  code?: 'slug-taken' | 'file-taken' | 'slug-invalid' | 'expired' | 'stale' | 'wrong-kind' | 'last-file' | 'not-found';
+  code?: 'slug-taken' | 'file-taken' | 'slug-invalid' | 'expired' | 'stale' | 'wrong-kind' | 'last-file' | 'not-found' | 'password-short';
 };
 
 export type ShareInputAccepted = {
@@ -94,6 +97,9 @@ function readPassword(raw: unknown): FieldResult<string | null | undefined> {
   if (raw === null || raw === '') return { value: null };
   if (typeof raw !== 'string') {
     return { error: 'Field "password" must be a string, null, or omitted', status: 400 };
+  }
+  if (raw.length < MIN_PASSWORD_LENGTH) {
+    return { error: `Field "password" must have at least ${MIN_PASSWORD_LENGTH} characters`, status: 400, code: 'password-short' };
   }
   return { value: raw };
 }

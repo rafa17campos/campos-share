@@ -14,6 +14,7 @@ import { POST as handleSweepOrphans } from '../app/api/shares/orphans/route.ts';
 import { GET as handleViewShare } from '../app/[slug]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
 import { replaceShare } from '../lib/shares.ts';
+import { hashPassword } from '../lib/auth.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
 
 const TEST_API_TOKEN = 'secret-test-token-xyz789';
@@ -1041,4 +1042,28 @@ test('An unlock stops working once the password changes or the share is created 
   await new Promise((r) => setTimeout(r, 5));
   assert.equal((await create('clave-dos-222')).status, 201);
   assert.doesNotMatch(await view(newCookie), /Contenido secreto/);
+});
+
+test('a new password needs eight characters, and a shorter one set before keeps opening its share', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  const page = { title: 'T', lang: 'es', kind: 'uploaded', html: '<p>contenido</p>' };
+  const create = (slug, password) => handleCreateShare(createApiRequest('https://share.example.invalid/api/shares', 'POST', { slug, ...page, password }));
+  const replace = (slug, password) => handleUpdateShare(createApiRequest(`https://share.example.invalid/api/shares/${slug}`, 'PUT', { ...page, password }), { params: Promise.resolve({ slug }) });
+
+  const refused = await create('corta', '1234567');
+  assert.equal(refused.status, 400);
+  assert.match((await refused.json()).error, /at least 8 characters/);
+  assert.equal(storage.blobs.size, 0);
+  assert.equal((await create('justa', '12345678')).status, 201);
+  const before = await storage.readMeta('justa');
+  assert.equal((await replace('justa', '1234567')).status, 400);
+  assert.equal((await storage.readMeta('justa')).etag, before.etag);
+
+  await storage.saveMeta('justa', { ...before.meta, passwordHash: await hashPassword('corta') });
+  const unlock = () => handleUnlockShare(createApiRequest('https://share.example.invalid/justa/unlock', 'POST', { password: 'corta' }, null), { params: Promise.resolve({ slug: 'justa' }) });
+  assert.match((await unlock()).headers.get('set-cookie') ?? '', /^share_unlock_justa=/);
+  assert.equal((await replace('justa', undefined)).status, 200, 'a replacement that does not mention it keeps it');
+  assert.match((await unlock()).headers.get('set-cookie') ?? '', /^share_unlock_justa=/);
+  assert.equal((await replace('justa', null)).status, 200);
 });
