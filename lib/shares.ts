@@ -12,8 +12,8 @@
 import {
   AssetConflictError,
   MetaConflictError,
-  type AssetHead,
-  type PutAssetOptions,
+  isReservedAssetName,
+  type MetaRead,
   type ShareAsset,
   type ShareMeta,
   type StorageProvider,
@@ -26,6 +26,8 @@ import { backoffBeforeRetry } from './conflictRetry.ts';
 import { getBaseUrl, getMaxFileMb } from './config.ts';
 import {
   SLUG_REGEX,
+  SWEEP_AGE_MS,
+  findUpload,
   hasExpired,
   isRejection,
   isValidAssetName,
@@ -58,10 +60,29 @@ export function isValidSlug(slug: unknown): slug is string {
   return typeof slug === 'string' && SLUG_REGEX.test(slug) && !RESERVED_SLUGS.has(slug);
 }
 
+/**
+ * A slug and a file name that routes of their own hide (`/api/shares/orphans`, `/<slug>/unlock`).
+ * Nothing new is published under them. They are still valid names, so what was published before
+ * they were reserved can be read, changed and deleted.
+ */
+const NO_NEW_SHARES = new Set(['orphans']);
+export const NO_NEW_FILE = 'unlock';
+
+/** Every reserved slug, as a message says it. */
+export const RESERVED_SLUGS_TEXT = `${new Intl.ListFormat('en-GB').format(
+  [...RESERVED_SLUGS, ...NO_NEW_SHARES].map((slug) => `"${slug}"`)
+)} are reserved`;
+
+/** Why files cannot be added to a slug, or a share published there: `existing` is its record, if it has one. */
+export function rejectReservedName(slug: string, files: { name: string }[], existing: ShareMeta | null): ShareInputRejection | null {
+  if (!existing && NO_NEW_SHARES.has(slug)) return invalidSlugRejection();
+  if (!files.some((f) => f?.name === NO_NEW_FILE) || existing?.assets.some((a) => a.name === NO_NEW_FILE)) return null;
+  return { error: `A file cannot be named "${NO_NEW_FILE}": its address is the one that opens a password-protected share`, status: 400 };
+}
+
 export function invalidSlugRejection(): ShareInputRejection {
   return {
-    error:
-      'Invalid slug. Slugs must be lowercase alphanumeric with single hyphens, and "admin", "api", "mcp" and "oauth" are reserved.',
+    error: `Invalid slug. Slugs must be lowercase alphanumeric with single hyphens, and ${RESERVED_SLUGS_TEXT}.`,
     status: 400,
     code: 'slug-invalid',
   };
@@ -168,6 +189,8 @@ export async function issueUploadUrls(
   }
 
   const existing = await storage.getMeta(slug);
+  const reserved = rejectReservedName(slug, files, existing);
+  if (reserved) return reserved;
   if (existing) {
     if (existing.kind !== 'generated') {
       return {
@@ -194,6 +217,8 @@ export type ShareWriteResult = {
   created: boolean;
   /** For a replaced page, the version of the document just written, from `contentVersion`. */
   pageVersion?: string;
+  /** For a replaced file, the version of the bytes just written, which another write may have replaced since. */
+  fileVersion?: string;
 };
 
 export function sha256Hex(data: Buffer | Uint8Array | string): string {
@@ -243,6 +268,8 @@ export type ReplaceShareOptions = ContentWriteOptions & {
   asPagePatch?: boolean;
 };
 
+const NOT_FOUND: ShareInputRejection = { error: 'Not Found', status: 404, code: 'not-found' };
+
 const MUTATION_ATTEMPTS = 8;
 
 /**
@@ -256,10 +283,10 @@ async function mutateShare(
   slug: string,
   change: (meta: ShareMeta) => Promise<ShareMeta | ShareInputRejection>
 ): Promise<ShareWriteResult | ShareInputRejection> {
-  if (!SLUG_REGEX.test(slug)) return { error: 'Not Found', status: 404, code: 'not-found' };
+  if (!SLUG_REGEX.test(slug)) return NOT_FOUND;
   for (let attempt = 1; ; attempt++) {
     const current = await storage.readMeta(slug);
-    if (!current) return { error: 'Not Found', status: 404, code: 'not-found' };
+    if (!current) return NOT_FOUND;
     const next = await change(current.meta);
     if (isRejection(next)) return next;
     try {
@@ -270,6 +297,43 @@ async function mutateShare(
       await backoffBeforeRetry(attempt);
     }
   }
+}
+
+type FoundBlob = { name: string; etag: string };
+
+/** Which of these are stored, and as what, so that `dropBlobs` deletes nothing stored since. */
+async function findBlobs(storage: StorageProvider, slug: string, names: string[]): Promise<FoundBlob[]> {
+  const heads = await Promise.all(names.map((name) => storage.headAsset(slug, name)));
+  return heads.flatMap((head, i) => (head ? [{ name: names[i], etag: head.etag }] : []));
+}
+
+async function dropBlobs(storage: StorageProvider, slug: string, found: FoundBlob[]): Promise<void> {
+  await Promise.all(found.map(({ name, etag }) => storage.deleteAssetAt(slug, name, etag)));
+}
+
+/**
+ * Deletes what a record just saved no longer names, as it was found before saving it. Somebody may have
+ * published the same names since: other bytes have another ETag, and for the same ones the record,
+ * read again, says so. One who is about to save it between that and the deletion still loses them.
+ */
+async function pruneBlobs(storage: StorageProvider, slug: string, found: FoundBlob[]): Promise<void> {
+  if (found.length === 0) return;
+  const now = await storage.getMeta(slug);
+  const named = (name: string) => now?.assets.some((a) => a.name === name) || (now?.kind === 'uploaded' && PAGE_BLOBS.includes(name));
+  await dropBlobs(storage, slug, found.filter(({ name }) => !named(name)));
+}
+
+/** The blobs that belong to a page and to nothing else. */
+const PAGE_BLOBS = [PAGE_ASSET_NAME, PAGE_DB_ASSET_NAME];
+
+/**
+ * A share that was not a page starts without the document and the data of an earlier one: a
+ * publication that did not finish, or a write under way while its page was deleted, can leave them
+ * behind. They are looked up before the caller makes sure that the share is not a page, so what is
+ * deleted afterwards is never the work of a page that came since.
+ */
+function findPageLeftovers(storage: StorageProvider, slug: string): Promise<FoundBlob[]> {
+  return findBlobs(storage, slug, PAGE_BLOBS);
 }
 
 function alreadyExists(slug: string): ShareInputRejection {
@@ -285,13 +349,11 @@ async function storeFirstPage(
   storage: StorageProvider,
   slug: string,
   html: string,
-  rev: string,
-  leftover: AssetHead | null
+  rev: string
 ): Promise<boolean> {
-  let condition: PutAssetOptions = leftover?.exists ? { ifMatch: leftover.etag } : { ifAbsent: true };
   for (let attempt = 1; ; attempt++) {
     try {
-      await storage.putAsset(slug, PAGE_ASSET_NAME, html, 'text/html; charset=utf-8', condition);
+      await storage.putAsset(slug, PAGE_ASSET_NAME, html, 'text/html; charset=utf-8', { ifAbsent: true });
       return true;
     } catch (err) {
       if (!(err instanceof AssetConflictError)) throw err;
@@ -304,9 +366,17 @@ async function storeFirstPage(
       }
       // Deleted since: the way is free.
       if (attempt === 3) throw err;
-      condition = { ifAbsent: true };
     }
   }
+}
+
+/**
+ * Stores again a page just published, with the record at `rev`, if it is gone: the sweep may have
+ * found a leftover with the same bytes, and so the same ETag, right before the record said page.
+ */
+async function restoreFirstPage(storage: StorageProvider, slug: string, html: string, rev: string): Promise<void> {
+  if (await storage.headAsset(slug, PAGE_ASSET_NAME)) return;
+  if ((await storage.getMeta(slug))?.rev === rev) await storeFirstPage(storage, slug, html, rev);
 }
 
 /**
@@ -323,6 +393,8 @@ export async function createShare(
 
   const existing = await storage.getMeta(slug);
   if (existing) return alreadyExists(slug);
+  const reserved = rejectReservedName(slug, Array.isArray(body.assets) ? (body.assets as { name: string }[]) : [], null);
+  if (reserved) return reserved;
 
   const validated = await validateShareInput(slug, body, storage);
   if (isRejection(validated)) return validated;
@@ -341,11 +413,10 @@ export async function createShare(
     passwordHash,
     ...(validated.database ? { database: true } : {}),
   };
-  // A page may be there without a record, left by a publication that did not finish.
-  const leftover = validated.kind === 'uploaded' ? await storage.headAsset(slug, PAGE_ASSET_NAME) : null;
+  const leftovers = await findPageLeftovers(storage, slug);
   let rev: string;
   try {
-    rev = await storage.saveMeta(slug, meta, { ifAbsent: true });
+    ({ rev } = await storage.saveMeta(slug, meta, { ifAbsent: true }));
   } catch (err) {
     if (err instanceof MetaConflictError) return alreadyExists(slug);
     throw err;
@@ -362,7 +433,9 @@ export async function createShare(
     };
     let stored: boolean;
     try {
-      stored = await storeFirstPage(storage, slug, validated.html, rev, leftover);
+      await dropBlobs(storage, slug, leftovers);
+      stored = await storeFirstPage(storage, slug, validated.html, rev);
+      if (stored) await restoreFirstPage(storage, slug, validated.html, rev);
     } catch (err) {
       await takeBack();
       throw err;
@@ -371,9 +444,149 @@ export async function createShare(
       await takeBack();
       return { error: `Somebody else wrote to "${slug}" while it was being published; it was not published. Try again`, status: 409 };
     }
+  } else {
+    // A folder serves neither, so it does not fail for them: the sweep has another go.
+    await dropBlobs(storage, slug, leftovers).catch(() => undefined);
   }
   if (meta.database) await ensurePageDb(storage, slug);
   return { meta, created: true };
+}
+
+type Protection = Pick<ShareMeta, 'passwordHash' | 'expiresAt'>;
+
+const sameProtection = (a: Protection, b: Protection) =>
+  (a.passwordHash || null) === (b.passwordHash || null) && (a.expiresAt || null) === (b.expiresAt || null);
+
+/** The one of two expiries that comes first. A stored date that will not parse is already expired. */
+function earlierExpiry(stored: string | null | undefined, asked: string | null | undefined): string | null | undefined {
+  if (!asked) return stored;
+  if (!stored) return asked;
+  return new Date(asked).getTime() < new Date(stored).getTime() ? asked : stored;
+}
+
+/** What a replacement has done so far, carried from each attempt to the next. */
+type ReplaceProgress = {
+  /** Hashed once, so an attempt recognises the password an earlier one put in the record. */
+  passwordHash?: string;
+  /** The ETag of the page it stored. */
+  page?: string;
+  tightened?: {
+    /** What the record goes back to if the replacement is refused. */
+    before: Protection;
+    after: Protection;
+    /** The record as the tightening saved it, once the store has said so. */
+    rev?: string;
+    /** Whether any attempt changed the expiry. */
+    movedExpiry: boolean;
+  };
+};
+
+/** The record a replacement leaves, from the one it finds, and the page to store with it, if any. */
+async function planReplacement(
+  storage: StorageProvider,
+  slug: string,
+  existing: ShareMeta,
+  body: ShareInputBody,
+  asPagePatch: boolean,
+  progress: ReplaceProgress
+): Promise<{ next: ShareMeta; html: string | null } | ShareInputRejection> {
+  if (asPagePatch && existing.kind !== 'uploaded') {
+    return { error: `Share "${slug}" is a folder, not a page`, status: 409, code: 'wrong-kind' };
+  }
+  const { title, description, lang } = existing;
+  const input = asPagePatch ? { title, description, lang, ...body, kind: 'uploaded' } : body;
+  const validated = await validateShareInput(slug, input, storage, existing.assets);
+  if (isRejection(validated)) return validated;
+  const reserved = rejectReservedName(slug, validated.assets, existing);
+  if (reserved) return reserved;
+  if (validated.expiresAt === undefined && hasExpired(existing.expiresAt)) {
+    return {
+      error: `Share "${slug}" expired at ${existing.expiresAt}. Send "expiresAt" with a new date, or null to remove the expiry, to replace it.`,
+      status: 409,
+      code: 'expired',
+    };
+  }
+
+  let passwordHash = existing.passwordHash;
+  if (validated.password) passwordHash = progress.passwordHash ??= await hashPassword(validated.password);
+  else if (validated.password === null) passwordHash = null;
+
+  // Turning the database off keeps its data; only deleting the page (or making it a folder) removes it.
+  const database =
+    validated.kind === 'uploaded' && (validated.database !== undefined ? validated.database : Boolean(existing.database));
+
+  const next: ShareMeta = {
+    slug,
+    title: validated.title,
+    description: validated.description,
+    lang: validated.lang,
+    createdAt: existing.createdAt,
+    kind: validated.kind,
+    assets: validated.assets,
+    expiresAt: validated.expiresAt !== undefined ? validated.expiresAt : existing.expiresAt,
+    passwordHash,
+    ...(database ? { database: true } : {}),
+  };
+  return { next, html: validated.html };
+}
+
+/**
+ * Puts in the record of a share whatever `next` protects it with and it has not got yet, and nothing
+ * of what `next` opens. Returns the record as it is then.
+ */
+async function tighten(
+  storage: StorageProvider,
+  slug: string,
+  current: MetaRead,
+  next: ShareMeta,
+  progress: ReplaceProgress
+): Promise<MetaRead> {
+  const { passwordHash, expiresAt } = current.meta;
+  const after = { passwordHash: next.passwordHash || passwordHash, expiresAt: earlierExpiry(expiresAt, next.expiresAt) };
+  if (sameProtection(after, current.meta)) return current;
+  const meta = { ...current.meta, ...after };
+  const earlier = progress.tightened;
+  // Noted before it is saved: a save whose answer gets lost may have happened.
+  progress.tightened = {
+    // The password found may be the one this replacement put there, kept by somebody else's write.
+    before: { passwordHash: earlier && passwordHash === earlier.after.passwordHash ? earlier.before.passwordHash : passwordHash, expiresAt },
+    after,
+    movedExpiry: Boolean(earlier?.movedExpiry) || (after.expiresAt || null) !== (expiresAt || null),
+  };
+  const { rev, etag } = await storage.saveMeta(slug, meta, { ifMatch: current.etag });
+  progress.tightened.rev = rev;
+  return { meta: { ...meta, rev }, etag };
+}
+
+/**
+ * Takes back the protection a refused replacement put in the record; false when some of it may have
+ * stayed. Somebody who wrote the record since may have kept the password they found there, and its
+ * salted hash tells it from one of theirs. An expiry says nothing about who set it, so it stays.
+ */
+async function untighten(storage: StorageProvider, slug: string, { page, tightened }: ReplaceProgress): Promise<boolean> {
+  if (!tightened) return true;
+  const { before, after, rev, movedExpiry } = tightened;
+  try {
+    // The page it protects did get stored.
+    if (page !== undefined && (await storage.headAsset(slug, PAGE_ASSET_NAME))?.etag === page) return false;
+    const restored = await mutateShare(storage, slug, async (meta) => ({
+      ...meta,
+      passwordHash: meta.passwordHash === after.passwordHash ? before.passwordHash : meta.passwordHash,
+      expiresAt: meta.rev === rev ? before.expiresAt : meta.expiresAt,
+    }));
+    if (isRejection(restored)) return true; // the share is gone, and its record with it
+    return !movedExpiry || restored.meta.expiresAt !== after.expiresAt;
+  } catch {
+    return false;
+  }
+}
+
+function partlyReplaced(slug: string, status: number): ShareInputRejection {
+  return {
+    error: `"${slug}" may not have been replaced as a whole, and the password or the expiry sent may have stayed. Send both again: reading it does not tell which password it has`,
+    status,
+    code: 'partly-replaced',
+  };
 }
 
 /**
@@ -382,6 +595,16 @@ export async function createShare(
  * expiry has passed is refused unless `body` restates `expiresAt`: the expiry is an access control,
  * so a replace never drops it unasked, and keeping it would republish content nobody can reach. The
  * record is written before anything is pruned, so a write that loses the race deletes nothing.
+ *
+ * A page and its record are two writes, and neither document should be served under less protection
+ * than it was given. So each attempt goes: tighten the record, store the page, save the record, which
+ * is when anything is loosened. It starts over when somebody else wrote the record in between, or,
+ * before loosening it, when the page there is no longer its own. Refused, it takes the tightening
+ * back, or answers `partly-replaced`; failing halfway, it leaves the stricter record and answers that.
+ *
+ * What that leaves: between the look at the page and the save that loosens the record, another
+ * replacement may store a private page, which is served openly until that one finds that the record
+ * changed and starts over, or for good if it dies right there. The store cannot write both at once.
  */
 export async function replaceShare(
   storage: StorageProvider,
@@ -389,82 +612,76 @@ export async function replaceShare(
   body: ShareInputBody,
   options: ReplaceShareOptions = {}
 ): Promise<ShareWriteResult | ShareInputRejection> {
-  let obsolete: string[] = [];
-  // Our own page write, so a retry after a record conflict is conditional on it, not on the version read.
-  let pageWritten: string | undefined;
-  let databaseTurnedOn = false;
-  const result = await mutateShare(storage, slug, async (existing) => {
-    if (options.asPagePatch && existing.kind !== 'uploaded') {
-      return { error: `Share "${slug}" is a folder, not a page`, status: 409, code: 'wrong-kind' };
-    }
-    const { title, description, lang } = existing;
-    const input = options.asPagePatch ? { title, description, lang, ...body, kind: 'uploaded' } : body;
-    const validated = await validateShareInput(slug, input, storage);
-    if (isRejection(validated)) return validated;
-    if (validated.expiresAt === undefined && hasExpired(existing.expiresAt)) {
-      return {
-        error: `Share "${slug}" expired at ${existing.expiresAt}. Send "expiresAt" with a new date, or null to remove the expiry, to replace it.`,
-        status: 409,
-        code: 'expired',
-      };
-    }
-
-    const keep = new Set(validated.assets.map((a) => a.name));
-    obsolete = existing.assets.filter((a) => !keep.has(a.name)).map((a) => `${slug}/${a.name}`);
-    if (existing.kind === 'uploaded' && validated.kind !== 'uploaded') {
-      // A folder has no page and no database: both go with the page they belonged to.
-      obsolete.push(`${slug}/${PAGE_ASSET_NAME}`, `${slug}/${PAGE_DB_ASSET_NAME}`);
-    }
-
-    if (validated.kind === 'uploaded' && validated.html) {
-      let ifMatch: string | undefined;
-      if (options.ifVersion !== undefined) {
-        if (pageWritten !== undefined) {
-          ifMatch = pageWritten;
-        } else {
-          const current = await currentEtagAt(storage, slug, PAGE_ASSET_NAME, options.ifVersion);
-          if (typeof current !== 'string') return current;
-          ifMatch = current;
-        }
+  if (!SLUG_REGEX.test(slug)) return NOT_FOUND;
+  const progress: ReplaceProgress = {};
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const result = await tryToReplace(storage, slug, body, options, progress);
+      if (!isRejection(result) || (await untighten(storage, slug, progress))) return result;
+      return partlyReplaced(slug, 409);
+    } catch (err) {
+      if (err instanceof MetaConflictError && attempt < MUTATION_ATTEMPTS) {
+        await backoffBeforeRetry(attempt);
+        continue;
       }
-      try {
-        const written = await storage.putAsset(slug, PAGE_ASSET_NAME, validated.html, 'text/html; charset=utf-8', { ifMatch });
-        pageWritten = written.etag;
-      } catch (err) {
-        if (err instanceof AssetConflictError) return staleVersion(slug, PAGE_ASSET_NAME, options.ifVersion ?? '');
-        throw err;
-      }
+      if (!progress.tightened) throw err;
+      console.error('a page was left partly replaced', (err as Error)?.name, (err as Error)?.message);
+      return partlyReplaced(slug, 500);
     }
-
-    let passwordHash = existing.passwordHash;
-    if (validated.password !== undefined) {
-      passwordHash = validated.password ? await hashPassword(validated.password) : null;
-    }
-
-    // Turning the database off keeps its data; only deleting the page (or making it a folder) removes it.
-    const database =
-      validated.kind === 'uploaded' && (validated.database !== undefined ? validated.database : Boolean(existing.database));
-    databaseTurnedOn = database && !existing.database;
-
-    return {
-      slug,
-      title: validated.title,
-      description: validated.description,
-      lang: validated.lang,
-      createdAt: existing.createdAt,
-      kind: validated.kind,
-      assets: validated.assets,
-      expiresAt: validated.expiresAt !== undefined ? validated.expiresAt : existing.expiresAt,
-      passwordHash,
-      ...(database ? { database: true } : {}),
-    };
-  });
-  if (isRejection(result)) return result;
-  if (obsolete.length > 0) {
-    await storage.deleteBlobs(obsolete);
   }
-  if (databaseTurnedOn) await ensurePageDb(storage, slug);
-  return pageWritten === undefined ? result : { ...result, pageVersion: contentVersion(pageWritten) };
+}
+
+/** One attempt of `replaceShare`. Throws MetaConflictError to be started over. */
+async function tryToReplace(
+  storage: StorageProvider,
+  slug: string,
+  body: ShareInputBody,
+  { asPagePatch = false, ifVersion }: ReplaceShareOptions,
+  progress: ReplaceProgress
+): Promise<ShareWriteResult | ShareInputRejection> {
+  let current = await storage.readMeta(slug);
+  if (!current) return NOT_FOUND;
+  const existing = current.meta;
+  const plan = await planReplacement(storage, slug, existing, body, asPagePatch, progress);
+  if (isRejection(plan)) return plan;
+  const { next, html } = plan;
+
+  const keep = new Set(next.assets.map((a) => a.name));
+  const obsolete = existing.assets.filter((a) => !keep.has(a.name)).map((a) => a.name);
+  // A folder has no page and no database: both go with the page they belonged to.
+  if (existing.kind === 'uploaded' && next.kind !== 'uploaded') obsolete.push(...PAGE_BLOBS);
+  const dropped = await findBlobs(storage, slug, obsolete);
+
+  if (html !== null) {
+    let ifMatch: string | undefined;
+    if (ifVersion !== undefined) {
+      // Once stored, the page this replaces is its own, no longer the version read.
+      const expected = progress.page ?? (await currentEtagAt(storage, slug, PAGE_ASSET_NAME, ifVersion));
+      if (typeof expected !== 'string') return expected;
+      ifMatch = expected;
+    }
+    // A folder too: its page is not served yet, but another replacement may be about to open it.
+    current = await tighten(storage, slug, current, next, progress);
+    if (existing.kind !== 'uploaded') {
+      const leftovers = await findPageLeftovers(storage, slug);
+      const now = await storage.getMeta(slug);
+      if (!now || now.rev !== current.meta.rev) throw new MetaConflictError(slug);
+      await dropBlobs(storage, slug, leftovers);
+    }
+    try {
+      progress.page = (await storage.putAsset(slug, PAGE_ASSET_NAME, html, 'text/html; charset=utf-8', { ifMatch })).etag;
+    } catch (err) {
+      if (err instanceof AssetConflictError) return staleVersion(slug, PAGE_ASSET_NAME, ifVersion ?? '');
+      throw err;
+    }
+    const opens = existing.kind !== 'uploaded' || !sameProtection(next, current.meta);
+    if (opens && (await storage.headAsset(slug, PAGE_ASSET_NAME))?.etag !== progress.page) throw new MetaConflictError(slug);
+  }
+  const { rev } = await storage.saveMeta(slug, next, { ifMatch: current.etag });
+  await pruneBlobs(storage, slug, dropped);
+  if (html !== null && existing.kind !== 'uploaded') await restoreFirstPage(storage, slug, html, rev);
+  if (next.database && !existing.database) await ensurePageDb(storage, slug);
+  return { meta: next, created: false, ...(html !== null ? { pageVersion: contentVersion(progress.page as string) } : {}) };
 }
 
 function notAFolder(slug: string): ShareInputRejection {
@@ -509,15 +726,12 @@ export async function appendAssets(
         code: 'file-taken',
       };
     }
+    const reserved = rejectReservedName(slug, additions, meta);
+    if (reserved) return reserved;
     const resolved: ShareAsset[] = [];
     for (const f of additions) {
-      const head = await storage.headAsset(slug, f.name);
-      if (!head || !head.exists) {
-        return {
-          error: `Declared asset "${f.name}" does not exist in storage under prefix "${slug}/"`,
-          status: 400,
-        };
-      }
+      const head = await findUpload(storage, slug, f.name, []);
+      if (isRejection(head)) return head;
       const sha256 = readSha256(f.sha256) as string | undefined;
       resolved.push({
         name: f.name,
@@ -566,8 +780,10 @@ export async function replaceAssetContent(
   }
   const sha256 = sha256Hex(data);
   const updatedAt = new Date().toISOString();
-  return mutateShare(storage, slug, async (meta) => {
+  const result = await mutateShare(storage, slug, async (meta) => {
     if (!meta.assets.some((a) => a.name === name)) return noSuchFile(slug, name);
+    // Replaced again since: the record describes the newer bytes, and whoever wrote them says how.
+    if ((await storage.headAsset(slug, name))?.etag !== written.etag) return meta;
     return {
       ...meta,
       assets: meta.assets.map((a) =>
@@ -575,6 +791,7 @@ export async function replaceAssetContent(
       ),
     };
   });
+  return isRejection(result) ? result : { ...result, fileVersion: contentVersion(written.etag) };
 }
 
 export type SyncAssetResult = { meta: ShareMeta; changed: boolean };
@@ -593,11 +810,12 @@ export async function syncAssetFromStorage(
   if (typeof declared === 'object') return declared;
   const refused = options.contentType === undefined ? null : rejectContentType(options.contentType);
   if (refused) return refused;
-  const head = await storage.headAsset(slug, name);
   let changed = false;
   const result = await mutateShare(storage, slug, async (meta) => {
     const stored = meta.assets.find((a) => a.name === name);
     if (!stored) return noSuchFile(slug, name);
+    // Read again on every attempt: a conflict may mean that the file was replaced once more.
+    const head = await storage.headAsset(slug, name);
     if (!head || !head.exists) {
       return { error: `File "${name}" is missing from storage under "${slug}/"`, status: 404 };
     }
@@ -644,12 +862,15 @@ export async function removeAsset(
   name: string,
   options: { keepShare?: boolean } = {}
 ): Promise<RemoveAssetResult | ShareInputRejection> {
+  let dropped: FoundBlob[] = [];
   const result = await mutateShare(storage, slug, async (meta) => {
     if (meta.kind !== 'generated') return notAFolder(slug);
     if (!meta.assets.some((a) => a.name === name)) return noSuchFile(slug, name);
     if (options.keepShare && meta.assets.length === 1) {
       return { error: `"${name}" is the only file of "${slug}"; delete the share instead`, status: 409, code: 'last-file' };
     }
+    // Found anew on every attempt: a conflict may mean that the file was replaced.
+    dropped = await findBlobs(storage, slug, [name]);
     return { ...meta, assets: meta.assets.filter((a) => a.name !== name) };
   });
   if (isRejection(result)) return result;
@@ -657,12 +878,66 @@ export async function removeAsset(
     await storage.deleteShare(slug);
     return { meta: null, shareDeleted: true };
   }
-  await storage.deleteBlobs([`${slug}/${name}`]);
+  await pruneBlobs(storage, slug, dropped);
   return { meta: result.meta, shareDeleted: false };
 }
 
 export async function deleteShare(storage: StorageProvider, slug: string): Promise<void> {
   await storage.deleteShare(slug);
+}
+
+export type SweepResult = {
+  /** Prefixes without a record that lost their files. */
+  prefixes: string[];
+  /** Files deleted from shares that exist, as `<slug>/<name>`. */
+  files: string[];
+};
+
+/** Whether the record, or the lack of one, leaves a stored file to nobody. */
+function isOrphan(meta: ShareMeta | null, name: string): boolean {
+  if (!meta || (meta.kind === 'generated' && PAGE_BLOBS.includes(name))) return true;
+  return !isReservedAssetName(name) && !meta.assets.some((a) => a.name === name);
+}
+
+/**
+ * Deletes what was uploaded and never published: everything under a prefix without a record, once
+ * its newest file is older than SWEEP_AGE_MS, and the files older than that in a share whose record
+ * does not name them. The record of a share, and the document and database of a page, are never touched;
+ * in a folder those two are leftovers as well.
+ *
+ * What is deleted can no longer be published (see PUBLISHABLE_AGE_MS), so the record, read again
+ * right before, names it if it ever will. The one way back is to upload it again: other bytes change
+ * its ETag, and its age, also read again, tells if the store renewed it. Between that and the deletion
+ * there are two requests to the store; an upload that lands there with the same bytes is lost, and
+ * publishing it then says that it does not exist. A page published there with the bytes of an old
+ * leftover would be lost too, so who publishes it looks at it once more (`restoreFirstPage`).
+ */
+export async function sweepOrphans(storage: StorageProvider): Promise<SweepResult> {
+  const cutoff = Date.now() - SWEEP_AGE_MS;
+  const bySlug = Map.groupBy(await storage.listFiles(), (f) => f.slug);
+  const prefixes = new Set<string>();
+  const files: string[] = [];
+  // A record that cannot be read says nothing about its files, so they stay.
+  const recordOf = (slug: string) => storage.getMeta(slug).catch(() => undefined);
+  for (const [slug, listed] of bySlug) {
+    const hadRecord = listed.some((f) => f.name === '__meta.json');
+    // An upload still going on keeps the files it brought earlier.
+    if (!hadRecord && listed.some((f) => f.uploadedAt >= cutoff)) continue;
+    const old = listed.filter((f) => f.uploadedAt < cutoff && f.name !== '__meta.json');
+    if (old.length === 0) continue;
+    const listedFor = hadRecord ? await recordOf(slug) : null;
+    if (listedFor === undefined) continue;
+    for (const { name, etag } of old.filter((f) => isOrphan(listedFor, f.name))) {
+      const head = await storage.headAsset(slug, name);
+      if (!head || head.uploadedAt >= cutoff) continue;
+      const meta = await recordOf(slug);
+      if (meta === undefined || Boolean(meta) !== hadRecord) break;
+      if (!isOrphan(meta, name) || !(await storage.deleteAssetAt(slug, name, etag))) continue;
+      if (hadRecord) files.push(`${slug}/${name}`);
+      else prefixes.add(slug);
+    }
+  }
+  return { prefixes: [...prefixes], files };
 }
 
 /** Every share, oldest first, so pages and listings are stable between calls. */

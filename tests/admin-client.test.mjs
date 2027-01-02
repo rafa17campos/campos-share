@@ -2,12 +2,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { assetName, contentTypeOf, decodeHtml, slugify } from '../public/admin/files.js';
-import { isValidAssetName } from '../lib/shares.ts';
+import { MIN_PASSWORD_LENGTH as PANEL_MIN_PASSWORD_LENGTH, NO_NEW_FILE as PANEL_NO_NEW_FILE, assetName, contentTypeOf, decodeHtml, slugify } from '../public/admin/files.js';
+import { NO_NEW_FILE, isValidAssetName } from '../lib/shares.ts';
+import { MIN_PASSWORD_LENGTH } from '../lib/shareInput.ts';
 
 globalThis.document ??= { documentElement: {} }; // messages.js sets the page's language when it loads
 const { MESSAGES } = await import('../public/admin/messages.js');
-const { editedFields, upload } = await import('../public/admin/uploads.js');
+const { editedFields, passwordChange, upload } = await import('../public/admin/uploads.js');
 
 const latin1 = (text) => Buffer.from(text, 'latin1');
 const asBuffer = (bytes) => new Uint8Array(bytes).buffer;
@@ -18,6 +19,7 @@ test('names given to uploaded files are ones the service accepts, and never repe
   assert.deepEqual(names.slice(0, 3), ['foto-2.jpg', 'foto-3.jpg', 'ano-nuevo.txt']);
   assert.equal(new Set(names).size, names.length);
   for (const name of names) assert.ok(isValidAssetName(name), name);
+  assert.deepEqual(['unlock', 'Unlock', 'unlock.txt'].map((n) => assetName(n, taken)), ['unlock-2', 'unlock-3', 'unlock.txt']);
   assert.equal(slugify('  ¡Ñandú & Cía! '), 'nandu-cia');
 });
 
@@ -42,6 +44,22 @@ test('a page is read in the encoding it was saved in', () => {
   for (const [what, bytes] of Object.entries(cases)) assert.match(decodeHtml(asBuffer(bytes)), /<p>año<\/p>/, what);
   const cyrillic = Buffer.concat([Buffer.from('<meta charset=windows-1251>'), Buffer.from([0xcf, 0xf0])]);
   assert.match(decodeHtml(asBuffer(cyrillic)), /Пр$/);
+});
+
+test('the panel follows the rules of the service for passwords and names', () => {
+  assert.equal(PANEL_NO_NEW_FILE, NO_NEW_FILE);
+  assert.equal(PANEL_MIN_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH);
+  for (const { errors } of Object.values(MESSAGES)) assert.ok(errors['password-short'].includes(String(MIN_PASSWORD_LENGTH)));
+});
+
+test('a password too short is refused before anything is sent', () => {
+  for (const typed of ['1', '1234567']) assert.throws(() => passwordChange(typed, false), (err) => Object.values(MESSAGES).some((m) => err.message === m.errors['password-short']));
+  assert.deepEqual(passwordChange('12345678', false), { password: '12345678' });
+  assert.deepEqual(passwordChange('', false), {});
+  assert.deepEqual(passwordChange('1', true), { password: null }, 'the field does not count once the password is being removed');
+  // The form builds its record, which calls this, before it uploads.
+  const publish = readFileSync('public/admin/panel.js', 'utf8').match(/async function publish\(progress\)[\s\S]*?\n  }\n/)[0];
+  assert.ok(publish.indexOf('recordOf(') < publish.indexOf('upload('));
 });
 
 test('both languages have every text, and every code the server sends has one', () => {

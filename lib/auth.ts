@@ -225,7 +225,11 @@ export function getUnlockCookieFromRequest(request: Request, slug: string): stri
   for (const c of cookies) {
     const [key, value] = c.trim().split('=');
     if (key === cookieName) {
-      return decodeURIComponent(value || '');
+      try {
+        return decodeURIComponent(value || '');
+      } catch {
+        return null; // Not one this service set.
+      }
     }
   }
   return null;

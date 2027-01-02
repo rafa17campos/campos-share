@@ -2,8 +2,8 @@
  * lib/oauth/pages.ts
  *
  * The two pages the authorization server shows a person: the login-and-consent form, and an error
- * that could not be sent back to the client because the client or its redirect could not be
- * trusted. Everything user-controlled is escaped; the pages carry no script.
+ * that is not sent back to the client because the client or its redirect could not be trusted, or
+ * because nobody has approved anything for a client that registered itself. Everything user-controlled is escaped; the pages carry no script.
  */
 
 import { escapeHtml } from '../renderer.ts';
@@ -28,9 +28,9 @@ const STYLE = `
 `;
 
 const SCOPE_TEXT: Record<string, string> = {
-  'files:read': 'List files and read their details',
-  'files:write': 'Upload new files',
-  'files:delete': 'Delete files and folders',
+  'files:read': 'Read every file and page and the data pages keep, also when protected by a password or expired',
+  'files:write': 'Publish files and pages, replace existing ones, set or remove their passwords and expiry, and change the data pages keep',
+  'files:delete': 'Delete files, folders, pages and the data pages keep',
 };
 
 function page(title: string, body: string): string {

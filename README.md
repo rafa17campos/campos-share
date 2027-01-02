@@ -25,10 +25,12 @@ A lightweight Next.js service on Vercel backed by Vercel Blob, serving standalon
   * Standard Node.js runtime only—no edge-runtime exclusives, no proprietary caching.
 * **Direct Client Uploads (Bypassing Function Payload Ceilings)**:
   * Vercel Functions enforce a 4.5 MB payload ceiling (`FUNCTION_PAYLOAD_TOO_LARGE`).
-  * Binary assets bypass function bodies entirely: clients request a scoped upload token (`POST /api/uploads`) and upload directly to Vercel Blob. `POST /api/shares` is called only after assets land.
+  * Binary assets bypass function bodies entirely: clients request a presigned upload URL (`POST /api/uploads`) and upload directly to Vercel Blob. `POST /api/shares` is called only after assets land.
   * Ceiling for each file is `SHARE_MAX_FILE_MB`, enforced by token constraints.
 * **HTTP Caching that survives an update**:
   * A file can be replaced in place and keep its URL, so nothing is cached as immutable. Unprotected, unexpiring shares and files: `public, max-age=0, must-revalidate` with the store's `ETag`; a browser's `If-None-Match` goes through to Blob, which answers `304` without moving the bytes when nothing changed.
+  * Files answer a single `Range` of bytes with `206` (or `416`), so a video can be seeked and a download resumed; `If-Range` is honoured, and a request for several ranges gets the whole file.
+  * Files without a password carry `Access-Control-Allow-Origin: *`, so the scripts of a page (which has an opaque origin) can `fetch` them, and expose `Accept-Ranges`, `Content-Range` and `ETag`. Protected files never do.
   * Password-protected shares: `private, no-cache`. Shared caches never retain protected content.
   * Expiring shares: `private, max-age=0, must-revalidate`. Evaluated on every request.
   * Every read of `__meta.json` and of file bytes bypasses Blob's CDN cache (`useCache: false`), and every write asks for the shortest cache the store allows. Blob otherwise serves reads from a cache for up to a minute after a delete or an overwrite, which is how a file just deleted read as "already exists" and how a file just added could be dropped by the next write.
@@ -40,7 +42,7 @@ A lightweight Next.js service on Vercel backed by Vercel Blob, serving standalon
   * Password hashing uses `crypto.scrypt` tuned to ~100ms key derivation time to defeat brute-force guessing without needing serverless state.
   * Requests attempting to unlock non-existent or unprotected slugs run dummy scrypt derivations to guarantee constant execution time and prevent slug probing.
   * Password attempts are rate limited per address and share (10 per 15 minutes, `429`), whether or not the slug exists. The address comes from `X-Forwarded-For` (always set on Vercel); without one, as with a bare `next start`, attempts are not limited rather than sharing one bucket that anyone could exhaust for everyone.
-  * Nothing we did not write runs on this origin: an uploaded page and every file that is not a plain picture, audio, video or PDF (`lib/contentType.ts`) are served under `Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals` (opaque origin, no cookies; forms and `alert`/`confirm`/`prompt` work, `localStorage` does not). `allow-same-origin` is never added: this origin also serves OAuth, MCP, `/api` and every share's unlock cookie (`lib/sandbox.ts`). The pages this service renders itself (a folder's page, the password prompt) carry `script-src 'none'`, and markdown links and images are limited to `http`, `https`, `mailto`, `tel` and relative URLs, judged after decoding character references (`java&#x73;cript:` is refused). A file's content type has to be a single `type/subtype`: a list such as `image/png, text/html` is refused (`400`), because browsers read it as HTML.
+  * Nothing we did not write runs on this origin: an uploaded page and every file that is not a plain picture, audio, video or PDF (`lib/contentType.ts`) are served under `Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals` (opaque origin, no cookies; forms and `alert`/`confirm`/`prompt` work, `localStorage` does not). `allow-same-origin` is never added: this origin also serves OAuth, MCP, `/api` and every share's unlock cookie (`lib/sandbox.ts`). The pages this service renders itself (a folder's page, the password prompt) carry `script-src 'none'`, and markdown links and images are limited to `http`, `https`, `mailto`, `tel` and relative URLs (which start from the note's own folder in the share), judged after decoding character references (`java&#x73;cript:` is refused). A file's content type has to be a single `type/subtype`: a list such as `image/png, text/html` is refused (`400`), because browsers read it as HTML.
   * Successful unlock sets an HTTP-only, `SameSite=Lax`, `Secure` cookie scoped to `Path=/[slug]` signed with `SHARE_COOKIE_SECRET` (never reusing `SHARE_API_TOKEN`). The signature also covers the share's creation time and password hash, so setting, changing or removing the password, or deleting the share and publishing it again under the same slug, ends every earlier unlock.
 
 ---
@@ -49,8 +51,10 @@ A lightweight Next.js service on Vercel backed by Vercel Blob, serving standalon
 
 All `/api/*` routes require `Authorization: Bearer <SHARE_API_TOKEN>`. Token validation uses constant-time comparison (`crypto.timingSafeEqual`). The one exception is `/api/db/*` (section 11), which also accepts the page token a page with a database carries.
 
+A refusal is `{ "error": "..." }`, for a person to read. That of a write also has a `code` when a caller may want to tell it from others: `slug-invalid` and `password-short` (`400`); `not-found` (`404`); `slug-taken`, `file-taken`, `wrong-kind` (a page where a folder is needed) and `expired` (`409`); and `partly-replaced` (`409` or `500`, section 5).
+
 ### 1. `POST /api/uploads`
-Issues a scoped Blob client upload token before files move.
+Issues a presigned upload URL for each file before files move. `PUT` the bytes to `uploadUrl` with the declared `Content-Type`; it works for 15 minutes.
 * **Request**:
   ```json
   {
@@ -63,13 +67,17 @@ Issues a scoped Blob client upload token before files move.
 * **Response (`200 OK`)**:
   ```json
   {
-    "clientToken": "vercel_blob_client_...",
-    "prefix": "hotel-comparison/"
+    "slug": "hotel-comparison",
+    "prefix": "hotel-comparison/",
+    "tokens": [
+      { "name": "informe.pdf", "pathname": "hotel-comparison/informe.pdf", "uploadUrl": "https://..." }
+    ],
+    "validUntil": 1789410000000
   }
   ```
 * **Errors**: `400` (invalid or reserved slug / missing files / file above `SHARE_MAX_FILE_MB`), `401` (unauthorized), `409` (the slug already holds a file with that name, or is an uploaded page; create never overwrites).
-* **File names**: at most 255 characters; no leading or trailing slash; no trailing space; no `..`; none of `\ % ? #`; no segment that is empty, `.` or starts with `__`. A file recorded with such a name before this rule is not served, but can still be deleted.
-* An existing slug accepts new file names: that is how a file joins a share. Upload it, then `PUT /api/shares/{slug}` with the full asset list. The slugs `admin`, `api`, `mcp` and `oauth` are reserved for application routes.
+* **File names**: at most 255 characters; no leading or trailing slash; no trailing space; no `..`; none of `\ % ? #`; no segment that is empty, `.` or starts with `__`. `unlock` is taken by the password form (`/<slug>/unlock`), so no new file can have that name. A file recorded with such a name before this rule is not served, but can still be deleted.
+* An existing slug accepts new file names: that is how a file joins a share. Upload it, then `PUT /api/shares/{slug}` with the full asset list. The slugs `admin`, `api`, `mcp`, `oauth` and `orphans` are reserved for application routes; a share already called `orphans` keeps working.
 * A file declared with `"overwrite": true` may replace one the share already holds, behind the same URL. After the `PUT` to the presigned URL, `PUT /api/shares/{slug}` with the same asset list refreshes its size and `etag` in the record. Assets in API responses carry `etag` and, once replaced, `updatedAt`.
 * Wherever an asset is declared (`POST /api/shares`, `PUT /api/shares/{slug}`, `POST /api/shares/{slug}/assets`, `PUT /api/shares/{slug}/assets/{name}`) it may carry `"sha256"`, the lowercase hex SHA-256 of its bytes. The service stores and echoes it, computes it itself for content it writes (MCP `upload_file`, `update_file`), and drops it when a presigned overwrite changes the bytes without restating it, so a digest in the record always describes the current content. Callers use it to know whether bytes are already published.
 
@@ -95,6 +103,7 @@ Creates a share record after assets have been uploaded to Blob.
     "password": null
   }
   ```
+  * `password` needs at least 8 characters. One set before this rule keeps working until it is changed.
   * For `kind: "uploaded"`, set `html` to the inline HTML string and omit assets.
   * For `kind: "uploaded"`, `"database": true` gives the page a shared database (section 11). A folder cannot have one (`400`). On `PUT /api/shares/{slug}`, omitting `database` keeps the stored value; `false` turns it off and keeps the data; turning a page into a folder deletes it.
 * **Response (`201 Created`)**:
@@ -114,7 +123,7 @@ Creates a share record after assets have been uploaded to Blob.
     ]
   }
   ```
-* **Errors**: `400` (validation failure or declared asset does not exist in Blob), `401`, `409` (slug exists).
+* **Errors**: `400` (validation failure, or a declared asset does not exist in Blob or was uploaded a day ago or more), `401`, `409` (slug exists).
 
 ### 3. `GET /api/shares`
 Lists all active shares.
@@ -129,8 +138,10 @@ Retrieves full share record and asset URLs.
 ### 5. `PUT /api/shares/{slug}`
 Replaces metadata and asset set for an existing share, pruning obsolete blobs.
 * **Request**: Same payload as `POST /api/shares`. Assets uploaded beforehand via `POST /api/uploads`. Omitting `expiresAt` or `password` keeps the stored value.
+  * For a page, a password or an earlier expiry is stored before the new document, and the removal of a password or a later expiry after it.
 * **Response (`200 OK`)**: Updated share record.
-* **Response (`409 Conflict`)**: The share has expired and the request omits `expiresAt`. Send a new date, or `null` to remove the expiry; a replace never drops an expiry unasked.
+* **Response (`409 Conflict`)**: The share has expired and the request omits `expiresAt`. Send a new date, or `null` to remove the expiry; a replace never drops an expiry unasked. Also, with `"code": "partly-replaced"`, when somebody else changed a page while it was being replaced and the password or expiry sent may have stayed in its record: send both again, because reading it does not tell which password it has.
+* **Response (`500`)** with the same `code`: the same, because the store failed halfway.
 
 ### 6. `DELETE /api/shares/{slug}`
 Deletes `<slug>/__meta.json` and all associated blobs under `<slug>/`.
@@ -156,7 +167,12 @@ Removes one file and prunes its blob. A generated share must keep at least one f
 `PUT /api/shares/{slug}` stays the way to change title, language, expiry, password or the whole asset set at once; the three routes above are the atomic way to touch one file. All record writes that start from a read use the store's ETag as a precondition and retry on conflict, so an update never builds on a copy another caller has already replaced.
 
 ### 10. `POST /api/shares/orphans`
-Sweeps and deletes `<slug>/` prefixes older than 24 hours that contain uploaded blobs but no `__meta.json`.
+Deletes what was uploaded and never published. Nothing runs it on a schedule.
+* A `<slug>/` prefix without `__meta.json`, once its newest blob is over 24 hours old.
+* In a share that exists, files over 24 hours old that its record does not name. `__meta.json` is never touched, nor are the `__page.html` and `__db.json` of a page; in a folder those two are leftovers of an earlier page and go too.
+* The file's age and the record are read again right before each deletion, so a file uploaded again or published since it was listed is kept.
+* A file that no record names can be published until ten minutes before it is 24 hours old. Those ten minutes keep the sweep away from a file being published. Publishing it later is refused and deletes it, so that it can be uploaded again under the same name.
+* **Response (`200 OK`)**: `{ "sweptPrefixes": ["old-upload"], "count": 1, "sweptFiles": ["hotel-comparison/borrador.pdf"] }`; `count` is the number of prefixes.
 
 ---
 
@@ -213,7 +229,7 @@ A **page** is the other kind of share (`kind: "uploaded"`): one HTML document se
 |---|---|---|---|
 | `upload_file` | Publishes inline content (`text` or `base64`, up to **3 MB** decoded) and returns the public URL. Creates the folder or adds to an existing one. Never overwrites. | `files:write` | writes |
 | `update_file` | Replaces the content of an existing file (inline, up to **3 MB** decoded) and keeps its URL. With the `version` from `read_file` it refuses to overwrite a change made since that read. | `files:write` | **destructive**, idempotent |
-| `create_upload_url` | Returns a presigned `PUT` URL (15 min, bound to content type and size) for files up to `SHARE_MAX_FILE_MB`, plus the URL the file will have. For large files and for clients that can run `curl`. `overwrite: true` replaces an existing file in place. | `files:write` | writes |
+| `create_upload_url` | Returns a presigned `PUT` URL (15 min, bound to content type and size) for files up to `SHARE_MAX_FILE_MB`, plus the URL the file will have. For large files and for clients that can run `curl`. `overwrite: true` replaces an existing file in place. | `files:write` | **destructive** (with `overwrite`) |
 | `complete_upload` | Publishes a file uploaded through `create_upload_url`, or refreshes its record after an overwrite. Idempotent. | `files:write` | idempotent |
 | `publish_page` | Publishes an HTML document (inline, up to **3 MB**) as a page at `$SHARE_BASE_URL/<prefix>`, optionally behind a `password` (at least 8 characters, no leading or trailing whitespace) and with a future `expires_at`. `database: true` gives it a shared database (`window.shareDb`, section 11). Never overwrites. | `files:write` | writes |
 | `update_page` | Replaces the document of an existing page and keeps its URL. Title, description, language, expiry (`expires_at`, empty string to remove) `password` (empty string to remove) and `database` (`false` turns it off and keeps the data) keep their stored value unless restated; an expired page is refused until `expires_at` is given. With the `version` from `read_file` it refuses to overwrite a change made since that read. | `files:write` | **destructive**, idempotent |
@@ -252,9 +268,9 @@ The MCP endpoint is an OAuth 2.1 resource server and the app is its own authoriz
 
 * **Discovery.** `/.well-known/oauth-protected-resource/mcp` (and the root variant) names the authorization server; `/.well-known/oauth-authorization-server` describes it. A request without a token gets `401` with `WWW-Authenticate: Bearer resource_metadata="..."`.
 * **Client registration.** Three ways, chosen by the client: Client ID Metadata Documents (an `https` URL as `client_id`, fetched and validated, never from private addresses), Dynamic Client Registration at `/oauth/register` (the `client_id` is the signed registration itself, so nothing is stored), or pre-registered clients from `MCP_OAUTH_CLIENTS`.
-* **Flow.** Authorization code with PKCE S256 only, `resource` bound to `$SHARE_BASE_URL/mcp` and copied into the token audience, `iss` in the authorization response. Access tokens last 1 hour, refresh tokens 30 days from the first grant.
+* **Flow.** Authorization code with PKCE S256 only, `resource` bound to `$SHARE_BASE_URL/mcp` and copied into the token audience, `iss` in the authorization response. A malformed authorization request is answered with an error page, not a redirect, unless the client is a pre-registered one; once the login page has been shown, the outcome (`access_denied` included) goes to the client's redirect. A cancellation that does not come from that page (by its `Origin`) ends on a page that says so. Access tokens last 1 hour, refresh tokens 30 days from the first grant.
 * **Login.** There is one resource owner. `/oauth/authorize` shows which host the access goes to and what it covers, and takes the passphrase; entering it is the consent. Anyone can register a client under any name, so the page says that the name proves nothing: judge by the host, and enter the passphrase only for a connection you have just started. No other site can frame the page. The hash lives in `MCP_LOGIN_PASSPHRASE_HASH` and is checked with scrypt in constant time.
-* **Scopes.** `files:read`, `files:write`, `files:delete`. Clients get all three unless they ask for less. Each tool checks its scope and answers with a tool error when it is missing.
+* **Scopes.** `files:read`, `files:write`, `files:delete`. Clients get all three unless they ask for less. Reading covers the content of everything, password-protected and expired pages and page data included; writing covers replacing what exists and changing its password. Each tool checks its scope and answers with a tool error when it is missing.
 * **Static token.** With `MCP_STATIC_TOKEN` set, `Authorization: Bearer <token>` is accepted with the scopes in `MCP_STATIC_TOKEN_SCOPES`. Meant for Gemini CLI and scripts; keep it out of shared configs.
 
 Because tokens are stateless, an authorization code is not single-use (its 60-second life and the PKCE verifier bound to it are the protection) and a single refresh token cannot be revoked on its own: rotate `MCP_OAUTH_SECRET` to revoke everything.

@@ -14,6 +14,7 @@ import { POST as handleSweepOrphans } from '../app/api/shares/orphans/route.ts';
 import { GET as handleViewShare } from '../app/[slug]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
 import { replaceShare } from '../lib/shares.ts';
+import { hashPassword } from '../lib/auth.ts';
 import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
 
 const TEST_API_TOKEN = 'secret-test-token-xyz789';
@@ -616,15 +617,20 @@ test('Orphan Sweep endpoint: POST /api/shares/orphans', async () => {
     uploadedAt: oldDate,
   });
 
+  // One hour short of the age: somebody may still be about to publish it.
+  const recent = { data: Buffer.from('x'), contentType: 'image/png', uploadedAt: new Date(Date.now() - 23 * 60 * 60 * 1000) };
+  storage.blobs.set('recent-slug/lost-file.png', recent);
+  storage.blobs.set('shared/a.png', { ...recent, uploadedAt: oldDate });
+  storage.blobs.set('shared/left.png', { ...recent, uploadedAt: oldDate });
+  storage.blobs.set('shared/recent.png', recent);
+  await storage.saveMeta('shared', { slug: 'shared', title: 'S', lang: 'es', createdAt: oldDate.toISOString(), kind: 'generated', assets: [{ name: 'a.png', originalName: 'a.png', contentType: 'image/png', sizeBytes: 1 }] });
+
+  assert.equal((await handleSweepOrphans(createApiRequest('https://share.example.invalid/api/shares/orphans', 'POST', null, null))).status, 401);
   const sweepReq = createApiRequest('https://share.example.invalid/api/shares/orphans', 'POST');
   const sweepRes = await handleSweepOrphans(sweepReq);
   assert.equal(sweepRes.status, 200);
-  const sweepJson = await sweepRes.json();
-  assert.equal(sweepJson.count, 1);
-  assert.equal(sweepJson.sweptPrefixes[0], 'orphan-slug');
-
-  // Verify blob was removed
-  assert.equal(storage.blobs.has('orphan-slug/lost-file.png'), false);
+  assert.deepEqual(await sweepRes.json(), { sweptPrefixes: ['orphan-slug'], count: 1, sweptFiles: ['shared/left.png'] });
+  assert.deepEqual([...storage.blobs.keys()].sort(), ['recent-slug/lost-file.png', 'shared/__meta.json', 'shared/a.png', 'shared/recent.png']);
 });
 
 test('Canonical URLs are immune to Host header spoofing', async () => {
@@ -677,6 +683,27 @@ test('Each declared file gets its own URL bound to its own pathname', async () =
     ]),
     /reserved/
   );
+});
+
+test('a refusal that a program may want to tell from others carries its code', async (t) => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  const page = (extra) => ({ slug: 'page', title: 'T', lang: 'es', kind: 'uploaded', html: '<p>x</p>', ...extra });
+  const create = (body) => handleCreateShare(createApiRequest('https://share.example.invalid/api/shares', 'POST', body));
+  const answer = async (res) => {
+    const { error, ...rest } = await res.json();
+    assert.equal(typeof error, 'string');
+    return [res.status, rest];
+  };
+  assert.equal((await create(page())).status, 201);
+  assert.deepEqual(await answer(await create(page())), [409, { code: 'slug-taken' }]);
+  assert.deepEqual(await answer(await create(page({ slug: 'other', password: 'short' }))), [400, { code: 'password-short' }]);
+  assert.deepEqual(await answer(await create(page({ slug: 'other', title: '' }))), [400, {}]);
+
+  t.mock.method(console, 'error', () => {});
+  storage.putAsset = () => Promise.reject(new Error('store down'));
+  const update = createApiRequest('https://share.example.invalid/api/shares/page', 'PUT', page({ password: 'a new password' }));
+  assert.deepEqual(await answer(await handleUpdateShare(update, { params: Promise.resolve({ slug: 'page' }) })), [500, { code: 'partly-replaced' }]);
 });
 
 test('An uploaded page is sandboxed into an opaque origin; a generated one is not', async () => {
@@ -1041,4 +1068,28 @@ test('An unlock stops working once the password changes or the share is created 
   await new Promise((r) => setTimeout(r, 5));
   assert.equal((await create('clave-dos-222')).status, 201);
   assert.doesNotMatch(await view(newCookie), /Contenido secreto/);
+});
+
+test('a new password needs eight characters, and a shorter one set before keeps opening its share', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  const page = { title: 'T', lang: 'es', kind: 'uploaded', html: '<p>contenido</p>' };
+  const create = (slug, password) => handleCreateShare(createApiRequest('https://share.example.invalid/api/shares', 'POST', { slug, ...page, password }));
+  const replace = (slug, password) => handleUpdateShare(createApiRequest(`https://share.example.invalid/api/shares/${slug}`, 'PUT', { ...page, password }), { params: Promise.resolve({ slug }) });
+
+  const refused = await create('corta', '1234567');
+  assert.equal(refused.status, 400);
+  assert.match((await refused.json()).error, /at least 8 characters/);
+  assert.equal(storage.blobs.size, 0);
+  assert.equal((await create('justa', '12345678')).status, 201);
+  const before = await storage.readMeta('justa');
+  assert.equal((await replace('justa', '1234567')).status, 400);
+  assert.equal((await storage.readMeta('justa')).etag, before.etag);
+
+  await storage.saveMeta('justa', { ...before.meta, passwordHash: await hashPassword('corta') });
+  const unlock = () => handleUnlockShare(createApiRequest('https://share.example.invalid/justa/unlock', 'POST', { password: 'corta' }, null), { params: Promise.resolve({ slug: 'justa' }) });
+  assert.match((await unlock()).headers.get('set-cookie') ?? '', /^share_unlock_justa=/);
+  assert.equal((await replace('justa', undefined)).status, 200, 'a replacement that does not mention it keeps it');
+  assert.match((await unlock()).headers.get('set-cookie') ?? '', /^share_unlock_justa=/);
+  assert.equal((await replace('justa', null)).status, 200);
 });

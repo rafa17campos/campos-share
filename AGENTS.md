@@ -15,7 +15,7 @@ This document serves as the operational contract for any AI coding agent reading
 The filesystem under `public/` is reserved strictly for application-level static assets (such as `robots.txt` and icons). It is no longer the share store.
 
 ### Publishing Flow for Agents / Callers:
-1. **Choose a slug**: Lowercase alphanumeric characters and single hyphens (`^[a-z0-9]+(-[a-z0-9]+)*$`). `admin`, `api`, `mcp` and `oauth` are reserved for application routes.
+1. **Choose a slug**: Lowercase alphanumeric characters and single hyphens (`^[a-z0-9]+(-[a-z0-9]+)*$`). `admin`, `api`, `mcp`, `oauth` and `orphans` are reserved for application routes.
 2. **For binary assets (`kind: "generated"`)**:
    - Request presigned upload URLs:
      `POST /api/uploads` with `{ "slug": "<slug>", "files": [ { "name": "...", "contentType": "...", "sizeBytes": 123 } ] }`
@@ -36,7 +36,7 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
 * **Every tool carries annotations** (`readOnlyHint`, `destructiveHint`, `idempotentHint`) and an `outputSchema`, and returns both text `content` and `structuredContent`. The one exception is `read_file`: its result is a file, not data, and a host that sees `structuredContent` reads only that (ChatGPT) while others read only the text, so it returns text alone (a `key: value` header block, then the content) rather than the file twice. `upload_file` never overwrites; replacing content is `update_file` (or `create_upload_url` with `overwrite`), marked destructive so hosts ask before running it. `read_file` is how a client sees what it is about to replace, and the `version` it returns makes `update_page`/`update_file` conditional (`ifVersion` in `lib/shares.ts`, `ifMatch` on the blob).
 * **A page is not a folder**: `kind: "uploaded"` stores its HTML at `<slug>/__page.html`, a reserved name no file operation can reach, so the file tools refuse a page and every such refusal names `publish_page` or `update_page` instead. Those two go through `createShare`/`replaceShare` like everything else; never write `__page.html` from a tool.
 * **The authorization server keeps no state**: client ids, codes and tokens are signed with `MCP_OAUTH_SECRET` (`lib/oauth/`). Adding a store for them reopens the no-database decision. The only login is the passphrase whose scrypt hash is `MCP_LOGIN_PASSPHRASE_HASH`.
-* **Static routes shadow slugs**: `app/admin`, `app/mcp`, `app/oauth` and `app/.well-known` win over `app/[slug]`, which is why those slugs are reserved in `lib/shares.ts`.
+* **Static routes shadow slugs**: `app/admin`, `app/mcp`, `app/oauth` and `app/.well-known` win over `app/[slug]`, which is why those slugs are reserved in `lib/shares.ts`. `app/api/shares/orphans` and `app/[slug]/unlock` hide a slug and a file name in the same way; those two are refused only for new items, so what already has them can still be read and deleted.
 
 ### The owner's panel
 `/admin` is the same share operations for a person with a passkey (see README, "Owner's panel"). Rules for anyone touching it:
@@ -57,8 +57,11 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
   * `__meta.json` is the sole source of truth. Link expiry is a date comparison at read time; password protection is a constant-time scrypt hash comparison at read time.
   * Adding a feature that requires a database requires reopening this architectural decision first.
 * **Record writes are conditional**:
-  * `lib/shares.ts` changes a share through `mutateShare`: read the record with its ETag, compute the new record, `saveMeta` with `ifMatch`, retry on `MetaConflictError`. Adding, replacing, syncing and removing a single file all go through it. A write that starts from a read and saves unconditionally is a bug, because Blob has no transactions and the other caller's change would vanish. Creating a share is the same rule from nothing: `saveMeta` with `ifAbsent`, and the page's HTML only once the record has claimed the slug.
-  * Prune blobs after the record is written, never before, so a write that loses the race deletes nothing.
+  * `lib/shares.ts` changes a share through `mutateShare`: read the record with its ETag, compute the new record, `saveMeta` with `ifMatch`, retry on `MetaConflictError`. Adding, replacing, syncing and removing a single file all go through it. A write that starts from a read and saves unconditionally is a bug, because Blob has no transactions and the other caller's change would vanish. Creating a share is the same rule from nothing: `saveMeta` with `ifAbsent`, and the page's HTML only once the record has claimed the slug. Replacing a page writes what protects it first: a new password or an earlier expiry goes into the record before the HTML, and removing one goes after, once the page stored is seen to be its own, also when it takes the place of a folder (`replaceShare`, which for that reason does not go through `mutateShare`).
+  * A file no record names is either young enough to be published or old enough to be swept, never both (`PUBLISHABLE_AGE_MS` and `SWEEP_AGE_MS` in `lib/shareInput.ts`). Whatever adds a file to a record finds it with `findUpload`, which checks its age and deletes one that is too old. Do not count on an upload of the same bytes to make a file new.
+  * A share that was not a page starts without `__page.html` and `__db.json` of an earlier one: `findPageLeftovers` and `dropBlobs`, for a new share and for a folder that becomes a page.
+  * A page has its record read again after its document, with or without a password (`app/[slug]/route.ts`): a record that did not change vouches for the document read in between.
+  * Prune blobs after the record is written, never before, so a write that loses the race deletes nothing. Delete them by the ETag they had before it was written, and only if the record, read again, still leaves them out (`findBlobs`, `pruneBlobs`): somebody may have published the same name since.
 * **Single Storage Module (Repatriation Escape Hatch)**:
   * `@vercel/blob` must ONLY be imported and called inside `lib/storage.ts`.
   * No other file in the repository may import from `@vercel/blob` or `@vercel/blob/client`.
@@ -74,6 +77,7 @@ The same shares are exposed as MCP tools at `$SHARE_BASE_URL/mcp` (see README, "
   * `og:image` is generated ONLY when the share has an image asset AND is neither password-protected nor expiring.
 * **Caching that survives an in-place update**:
   * Public, non-expiring share pages (`GET /[slug]`): `public, max-age=0, must-revalidate` with `ETag` and `304 Not Modified`.
+  * A single `Range` is answered with `206` (or `416`) and the same headers as the whole file; the SDK reports both as something else, see `getAsset` in `lib/storage.ts`.
   * Public, non-expiring raw assets (`GET /[slug]/<filename>`): `public, max-age=0, must-revalidate` with the store's `ETag`; `If-None-Match` is forwarded to Blob so an unchanged file is a `304` with no transfer. Never `immutable`: a file can be replaced behind the same URL (`overwrite` on `POST /api/uploads`, `update_file` in MCP).
   * Password-protected shares and assets: `private, no-cache`.
   * Expiring shares and assets: `private, max-age=0, must-revalidate`.

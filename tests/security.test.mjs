@@ -74,6 +74,32 @@ test('markdown links and images cannot carry a script scheme', () => {
   assert.match(html, /href="#"/);
 });
 
+test('a name with an ampersand can be linked, and no other reference gets through', () => {
+  const srcOf = (md) => renderMarkdown(md, '/n/').match(/src="([^"]*)"/)[1];
+  for (const md of ['![a](a&b.png)', '![a](a&amp;b.png)', '![a](a&#38;b.png)']) assert.match(srcOf(md), /^\/n\/a&(amp|#38);b\.png$/, md);
+  assert.equal(srcOf('![a](a&copy.png)'), '/n/a&amp;copy.png', 'not a reference once written out');
+  assert.equal(srcOf('![a](<Tom & Jerry.png>)'), '/n/Tom%20&amp;%20Jerry.png');
+  for (const bad of ['javascript&colon;alert(1)', 'java&Tab;script:alert(1)', 'a&copy;b.png', 'javascript&amp;colon;alert(1)', 'java&amp;#x73;cript:alert(1)', '&amp;#106;avascript:alert(1)']) {
+    assert.equal(safeHref(bad), '#', bad);
+  }
+});
+
+test('relative links and images of a note start from its own folder in the share', async () => {
+  const storage = new MemoryStorage();
+  setStorageForTesting(storage);
+  const note = [
+    '![a](foto.png) [b](./sub/otra.md) [c](../raiz.pdf) ![d](con%20espacio.png)',
+    '[e](/otra) [f](#ancla) [g](?q=1) [h](https://ok.example/x) [i](mailto:a@b.c) [j](//ok.example/y)',
+    '[k](&#x2f;&#x2f;ok.example/z) [l](http&#58;//ok.example) [m](java&#x73;cript:alert(1))',
+  ].join('\n\n');
+  await seed(storage, 'notas', [['viaje/día uno/nota.md', note, 'text/markdown'], ['nota.md', '![a](foto.png)', 'text/markdown']]);
+  const html = await (await handleViewShare(new Request(`${BASE}/notas`), { params: Promise.resolve({ slug: 'notas' }) })).text();
+  const folder = `${BASE}/notas/viaje/d%C3%ADa%20uno/`;
+  for (const src of [`${folder}foto.png`, `${folder}con%20espacio.png`, `${BASE}/notas/foto.png`]) assert.ok(html.includes(`src="${src}"`), src);
+  const kept = ['/otra', '#ancla', '?q=1', 'https://ok.example/x', 'mailto:a@b.c', '//ok.example/y', '&#x2f;&#x2f;ok.example/z', 'http&#58;//ok.example', '#'];
+  for (const href of [`${folder}./sub/otra.md`, `${folder}../raiz.pdf`, ...kept]) assert.ok(html.includes(`href="${href}"`), href);
+});
+
 async function seed(storage, slug, assets) {
   const recorded = [];
   for (const [name, body, type] of assets) {
@@ -428,7 +454,7 @@ test('a publication never ends up serving the page of an older one, nor none', a
   assert.deepEqual(await stateOf(storage), ['reemplazo', '<p>reemplazo</p>']);
 
   // A deletion still going on takes away the leftover page this one was going to write over.
-  storage = around('nueva', (s) => s.deleteBlobs(['pagina/__page.html']));
+  storage = around('nueva', (s) => s.blobs.delete('pagina/__page.html'));
   await storage.putAsset('pagina', '__page.html', 'resto', 'text/html');
   assert.ok((await createShare(storage, 'pagina', page('nueva'))).created);
   assert.deepEqual(await stateOf(storage), ['nueva', '<p>nueva</p>']);

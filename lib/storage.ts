@@ -79,6 +79,27 @@ export interface AssetRead {
   etag: string;
   /** True when the caller's `ifNoneMatch` matched and nothing was transferred. */
   notModified: boolean;
+  /**
+   * The `Content-Range` of the answer, set when a `range` was answered as one: `stream` and `size`
+   * are then those of the part, or there is no stream because the file has none of the bytes asked
+   * for. Absent when the whole file came back.
+   */
+  contentRange?: string;
+}
+
+export interface GetAssetOptions {
+  ifNoneMatch?: string;
+  /** A single byte range, as the `Range` header writes it. The store may answer with the whole file. */
+  range?: string;
+}
+
+/** A stored file as a listing shows it. */
+export interface StoredFile {
+  slug: string;
+  name: string;
+  /** Epoch ms of its last write. */
+  uploadedAt: number;
+  etag: string;
 }
 
 export interface AssetHead {
@@ -86,6 +107,8 @@ export interface AssetHead {
   size: number;
   contentType: string;
   etag: string;
+  /** Epoch ms of its last write. One of the same bytes leaves the ETag as it was, and may leave this too. */
+  uploadedAt: number;
 }
 
 /**
@@ -146,6 +169,10 @@ export class AssetConflictError extends Error {
   }
 }
 
+/**
+ * A conditional write resolves, whatever its condition says, when the file already has these very
+ * bytes: the store's client retries, so they may well be its own, whose answer got lost.
+ */
 export interface PutAssetOptions {
   /** Write only if the file still carries this ETag; otherwise throw `AssetConflictError`. */
   ifMatch?: string;
@@ -156,6 +183,12 @@ export interface PutAssetOptions {
 /** A file's bytes and the ETag of exactly those bytes, as a conditional write compares it. */
 export interface ContentForUpdate {
   data: Uint8Array;
+  etag: string;
+}
+
+/** What a save gave the record: its `rev`, by which its author can recognise it later, and its ETag. */
+export interface SavedMeta {
+  rev: string;
   etag: string;
 }
 
@@ -186,6 +219,10 @@ function isNotFound(err: unknown): boolean {
   );
 }
 
+function isPreconditionFailed(err: unknown): boolean {
+  return err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError';
+}
+
 export interface SaveMetaOptions {
   /** Write only if the record still carries this ETag; otherwise throw `MetaConflictError`. */
   ifMatch?: string;
@@ -196,8 +233,7 @@ export interface SaveMetaOptions {
 export interface StorageProvider {
   getMeta(slug: string): Promise<ShareMeta | null>;
   readMeta(slug: string): Promise<MetaRead | null>;
-  /** Returns the `rev` this save gave the record, by which its author can recognise it later. */
-  saveMeta(slug: string, meta: ShareMeta, options?: SaveMetaOptions): Promise<string>;
+  saveMeta(slug: string, meta: ShareMeta, options?: SaveMetaOptions): Promise<SavedMeta>;
   putAsset(
     slug: string,
     filename: string,
@@ -205,7 +241,7 @@ export interface StorageProvider {
     contentType: string,
     options?: PutAssetOptions
   ): Promise<{ url: string; size: number; etag: string }>;
-  getAsset(slug: string, filename: string, options?: { ifNoneMatch?: string }): Promise<AssetRead | null>;
+  getAsset(slug: string, filename: string, options?: GetAssetOptions): Promise<AssetRead | null>;
   /**
    * A file's text with the ETag a conditional write (`ifMatch`) compares against. Use this, never
    * `getAsset`, to read something you are about to rewrite: see `VercelBlobStorage.readForUpdate`.
@@ -214,14 +250,14 @@ export interface StorageProvider {
   headAsset(slug: string, filename: string): Promise<AssetHead | null>;
   createUploadTokens(slug: string, files: UploadRequestFile[]): Promise<UploadTokensResult>;
   deleteShare(slug: string): Promise<void>;
-  deleteBlobs(urls: string[]): Promise<void>;
-  /** Deletes one file only while it still carries `etag`; does nothing once somebody else wrote it. */
-  deleteAssetAt(slug: string, filename: string, etag: string): Promise<void>;
+  /** Deletes one file only while it still carries `etag`; false, and nothing done, once somebody else wrote or deleted it. */
+  deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean>;
   /** Every share's record, or only those whose slug starts with `slugPrefix`, filtered before any record is read. */
   listAllShares(slugPrefix?: string): Promise<ShareMeta[]>;
   /** Size in bytes of the file called `filename` in every share that has one, by slug, from a listing alone. */
   sizesOf(filename: string): Promise<Map<string, number>>;
-  listOrphanPrefixes(olderThanMs?: number): Promise<string[]>;
+  /** Every stored file, system blobs included, from a listing alone. */
+  listFiles(): Promise<StoredFile[]>;
 }
 
 /**
@@ -273,10 +309,10 @@ export class VercelBlobStorage implements StorageProvider {
     return data ? { data, etag: first as string } : null;
   }
 
-  private async headPath(pathname: string): Promise<{ size: number; contentType: string; etag: string } | null> {
+  private async headPath(pathname: string): Promise<Omit<AssetHead, 'exists'> | null> {
     try {
       const result = await head(pathname, { token: this.token });
-      return { size: result.size, contentType: result.contentType, etag: result.etag };
+      return { size: result.size, contentType: result.contentType, etag: result.etag, uploadedAt: new Date(result.uploadedAt).getTime() };
     } catch (err: unknown) {
       if (isNotFound(err)) return null;
       throw err;
@@ -297,11 +333,11 @@ export class VercelBlobStorage implements StorageProvider {
     return this.readForUpdate(`${slug}/${filename}`);
   }
 
-  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<string> {
+  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<SavedMeta> {
     const metaPath = `${slug}/__meta.json`;
     const { rev, body } = serializeMeta(meta);
     try {
-      await put(metaPath, body, {
+      const { etag } = await put(metaPath, body, {
         access: BLOB_ACCESS,
         contentType: 'application/json; charset=utf-8',
         addRandomSuffix: false,
@@ -310,19 +346,15 @@ export class VercelBlobStorage implements StorageProvider {
         token: this.token,
         ...(options.ifMatch ? { ifMatch: options.ifMatch } : {}),
       });
-      return rev;
+      return { rev, etag };
     } catch (err: unknown) {
-      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') {
-        throw new MetaConflictError(slug);
-      }
+      const refused = isPreconditionFailed(err);
       // As in putAsset, a create-only put onto an existing record has no error of its own. The SDK
       // retries, so the record found may be the one just written: `rev` tells it apart.
-      if (options.ifAbsent) {
-        const now = await this.fetchBytes(metaPath).catch(() => null);
-        if (now) {
-          if (new TextDecoder().decode(now) === body) return rev;
-          throw new MetaConflictError(slug);
-        }
+      if (refused || options.ifAbsent) {
+        const now = await this.readForUpdate(metaPath).catch(() => null);
+        if (now && new TextDecoder().decode(now.data) === body) return { rev, etag: now.etag };
+        if (refused || now) throw new MetaConflictError(slug);
       }
       throw err;
     }
@@ -349,19 +381,15 @@ export class VercelBlobStorage implements StorageProvider {
         ...(options.ifMatch ? { ifMatch: options.ifMatch } : {}),
       });
     } catch (err: unknown) {
-      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') {
-        throw new AssetConflictError(slug, filename);
-      }
+      const refused = isPreconditionFailed(err);
       // Blob has no dedicated error for a create-only put onto an existing pathname (the SDK reports
       // it as an unknown error), so ask the store. The SDK retries, so a file with these very bytes
       // is this write, whose answer got lost; any other was created by somebody else.
-      if (options.ifAbsent) {
+      if (refused || options.ifAbsent) {
         const now = await this.readForUpdate(assetPath).catch(() => null);
-        if (now) {
-          const bytes = Buffer.from(body);
-          if (!bytes.equals(now.data)) throw new AssetConflictError(slug, filename);
-          return { url: assetPath, size: bytes.length, etag: now.etag };
-        }
+        const bytes = Buffer.from(body);
+        if (now && bytes.equals(now.data)) return { url: assetPath, size: bytes.length, etag: now.etag };
+        if (refused || now) throw new AssetConflictError(slug, filename);
       }
       throw err;
     }
@@ -372,7 +400,7 @@ export class VercelBlobStorage implements StorageProvider {
   async getAsset(
     slug: string,
     filename: string,
-    options: { ifNoneMatch?: string } = {}
+    options: GetAssetOptions = {}
   ): Promise<AssetRead | null> {
     const assetPath = `${slug}/${filename}`;
     try {
@@ -381,7 +409,7 @@ export class VercelBlobStorage implements StorageProvider {
         token: this.token,
         useCache: false,
         ifNoneMatch: options.ifNoneMatch,
-        headers: IDENTITY,
+        headers: options.range ? { ...IDENTITY, range: options.range } : IDENTITY,
       });
       if (!result) return null;
       if (result.statusCode === 304) {
@@ -396,9 +424,16 @@ export class VercelBlobStorage implements StorageProvider {
         size: result.blob.size,
         etag: result.blob.etag,
         notModified: false,
+        // The SDK reports a partial answer as a 200 too: only this header tells them apart.
+        contentRange: result.headers.get('content-range') ?? undefined,
       };
     } catch (err: unknown) {
       if (isNotFound(err)) return null;
+      // A 416 has no error of its own in the SDK, which names the status only in the message.
+      if (options.range && /\bFailed to fetch blob: 416\b/.test((err as Error)?.message ?? '')) {
+        const now = await this.headPath(assetPath);
+        return now && { stream: null, contentType: '', size: 0, etag: now.etag, notModified: false, contentRange: `bytes */${now.size}` };
+      }
       throw err;
     }
   }
@@ -455,16 +490,12 @@ export class VercelBlobStorage implements StorageProvider {
     return { slug, prefix, tokens, validUntil };
   }
 
-  async deleteBlobs(urls: string[]): Promise<void> {
-    if (urls.length === 0) return;
-    await del(urls, { token: this.token });
-  }
-
-  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<void> {
+  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean> {
     try {
       await del(`${slug}/${filename}`, { token: this.token, ifMatch: etag });
+      return true;
     } catch (err: unknown) {
-      if (err instanceof BlobPreconditionFailedError || (err as { name?: string })?.name === 'BlobPreconditionFailedError') return;
+      if (isPreconditionFailed(err) || isNotFound(err)) return false;
       throw err;
     }
   }
@@ -552,44 +583,19 @@ export class VercelBlobStorage implements StorageProvider {
     return sizes;
   }
 
-  async listOrphanPrefixes(olderThanMs: number = 24 * 60 * 60 * 1000): Promise<string[]> {
-    const cutoffTime = Date.now() - olderThanMs;
-    const prefixMap = new Map<string, { hasMeta: boolean; oldestUpload: number }>();
+  async listFiles(): Promise<StoredFile[]> {
+    const files: StoredFile[] = [];
     let cursor: string | undefined = undefined;
-
     do {
-      const listResult: ListBlobResult = await list({
-        cursor,
-        limit: 1000,
-        token: this.token,
-      });
-
-      for (const b of listResult.blobs) {
-        const slashIndex = b.pathname.indexOf('/');
-        if (slashIndex === -1) continue;
-        const prefix = b.pathname.slice(0, slashIndex);
-        const uploadedTime = new Date(b.uploadedAt).getTime();
-
-        const current = prefixMap.get(prefix) || { hasMeta: false, oldestUpload: uploadedTime };
-        if (b.pathname === `${prefix}/__meta.json`) {
-          current.hasMeta = true;
-        }
-        if (uploadedTime < current.oldestUpload) {
-          current.oldestUpload = uploadedTime;
-        }
-        prefixMap.set(prefix, current);
+      const page: ListBlobResult = await list({ cursor, limit: 1000, token: this.token });
+      for (const b of page.blobs) {
+        const slash = b.pathname.indexOf('/');
+        if (slash === -1) continue;
+        files.push({ slug: b.pathname.slice(0, slash), name: b.pathname.slice(slash + 1), uploadedAt: new Date(b.uploadedAt).getTime(), etag: b.etag });
       }
-
-      cursor = listResult.hasMore ? listResult.cursor : undefined;
+      cursor = page.hasMore ? page.cursor : undefined;
     } while (cursor);
-
-    const orphans: string[] = [];
-    for (const [prefix, data] of prefixMap.entries()) {
-      if (!data.hasMeta && data.oldestUpload < cutoffTime) {
-        orphans.push(prefix);
-      }
-    }
-    return orphans;
+    return files;
   }
 }
 
@@ -615,19 +621,20 @@ export class MemoryStorage implements StorageProvider {
     return { meta: JSON.parse(text) as ShareMeta, etag: memoryEtag(entry.data) };
   }
 
-  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<string> {
+  async saveMeta(slug: string, meta: ShareMeta, options: SaveMetaOptions = {}): Promise<SavedMeta> {
     if (options.ifMatch) {
       const current = this.blobs.get(`${slug}/__meta.json`);
       if (!current || memoryEtag(current.data) !== options.ifMatch) throw new MetaConflictError(slug);
     }
     if (options.ifAbsent && this.blobs.has(`${slug}/__meta.json`)) throw new MetaConflictError(slug);
     const { rev, body } = serializeMeta(meta);
+    const data = new TextEncoder().encode(body);
     this.blobs.set(`${slug}/__meta.json`, {
-      data: new TextEncoder().encode(body),
+      data,
       contentType: 'application/json; charset=utf-8',
       uploadedAt: new Date(),
     });
-    return rev;
+    return { rev, etag: memoryEtag(data) };
   }
 
   async putAsset(
@@ -637,14 +644,13 @@ export class MemoryStorage implements StorageProvider {
     contentType: string,
     options: PutAssetOptions = {}
   ): Promise<{ url: string; size: number; etag: string }> {
-    if (options.ifMatch) {
-      const current = this.blobs.get(`${slug}/${filename}`);
-      if (!current || memoryEtag(current.data) !== options.ifMatch) throw new AssetConflictError(slug, filename);
-    }
-    if (options.ifAbsent && this.blobs.has(`${slug}/${filename}`)) {
-      throw new AssetConflictError(slug, filename);
-    }
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
+    const current = this.blobs.get(`${slug}/${filename}`);
+    const refused = options.ifMatch ? !current || memoryEtag(current.data) !== options.ifMatch : options.ifAbsent && current;
+    if (refused) {
+      if (!current || !Buffer.from(bytes).equals(current.data)) throw new AssetConflictError(slug, filename);
+      return { url: `${slug}/${filename}`, size: bytes.length, etag: memoryEtag(bytes) };
+    }
     this.blobs.set(`${slug}/${filename}`, {
       data: bytes,
       contentType,
@@ -663,7 +669,7 @@ export class MemoryStorage implements StorageProvider {
   async getAsset(
     slug: string,
     filename: string,
-    options: { ifNoneMatch?: string } = {}
+    options: GetAssetOptions = {}
   ): Promise<AssetRead | null> {
     const entry = this.blobs.get(`${slug}/${filename}`);
     if (!entry) return null;
@@ -672,9 +678,21 @@ export class MemoryStorage implements StorageProvider {
       return { stream: null, contentType: '', size: 0, etag, notModified: true };
     }
 
+    const total = entry.data.length;
+    const asked = options.range?.match(/^bytes=(\d*)-(\d*)$/);
+    let data = entry.data;
+    let contentRange: string | undefined;
+    if (asked) {
+      const first = asked[1] ? Number(asked[1]) : Math.max(0, total - Number(asked[2]));
+      const last = asked[1] && asked[2] ? Math.min(Number(asked[2]), total - 1) : total - 1;
+      if (first > last) return { stream: null, contentType: '', size: 0, etag, notModified: false, contentRange: `bytes */${total}` };
+      data = data.subarray(first, last + 1);
+      contentRange = `bytes ${first}-${last}/${total}`;
+    }
+
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(entry.data);
+        controller.enqueue(data);
         controller.close();
       },
     });
@@ -682,9 +700,10 @@ export class MemoryStorage implements StorageProvider {
     return {
       stream,
       contentType: entry.contentType,
-      size: entry.data.length,
+      size: data.length,
       etag,
       notModified: false,
+      contentRange,
     };
   }
 
@@ -707,6 +726,7 @@ export class MemoryStorage implements StorageProvider {
       size: entry.data.length,
       contentType: entry.contentType,
       etag: memoryEtag(entry.data),
+      uploadedAt: entry.uploadedAt.getTime(),
     };
   }
 
@@ -735,19 +755,10 @@ export class MemoryStorage implements StorageProvider {
     return { slug, prefix, tokens, validUntil };
   }
 
-  async deleteBlobs(urls: string[]): Promise<void> {
-    for (const url of urls) {
-      for (const [key] of this.blobs.entries()) {
-        if (key === url || url.endsWith(`/${key}`)) {
-          this.blobs.delete(key);
-        }
-      }
-    }
-  }
-
-  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<void> {
+  async deleteAssetAt(slug: string, filename: string, etag: string): Promise<boolean> {
     const current = this.blobs.get(`${slug}/${filename}`);
-    if (current && memoryEtag(current.data) === etag) this.blobs.delete(`${slug}/${filename}`);
+    if (!current || memoryEtag(current.data) !== etag) return false;
+    return this.blobs.delete(`${slug}/${filename}`);
   }
 
   async deleteShare(slug: string): Promise<void> {
@@ -779,33 +790,14 @@ export class MemoryStorage implements StorageProvider {
     return sizes;
   }
 
-  async listOrphanPrefixes(olderThanMs: number = 24 * 60 * 60 * 1000): Promise<string[]> {
-    const cutoffTime = Date.now() - olderThanMs;
-    const prefixMap = new Map<string, { hasMeta: boolean; oldestUpload: number }>();
-
-    for (const [key, entry] of this.blobs.entries()) {
-      const slashIndex = key.indexOf('/');
-      if (slashIndex === -1) continue;
-      const prefix = key.slice(0, slashIndex);
-      const uploadedTime = entry.uploadedAt.getTime();
-
-      const current = prefixMap.get(prefix) || { hasMeta: false, oldestUpload: uploadedTime };
-      if (key === `${prefix}/__meta.json`) {
-        current.hasMeta = true;
-      }
-      if (uploadedTime < current.oldestUpload) {
-        current.oldestUpload = uploadedTime;
-      }
-      prefixMap.set(prefix, current);
+  async listFiles(): Promise<StoredFile[]> {
+    const files: StoredFile[] = [];
+    for (const [pathname, entry] of this.blobs) {
+      const slash = pathname.indexOf('/');
+      if (slash === -1) continue;
+      files.push({ slug: pathname.slice(0, slash), name: pathname.slice(slash + 1), uploadedAt: entry.uploadedAt.getTime(), etag: memoryEtag(entry.data) });
     }
-
-    const orphans: string[] = [];
-    for (const [prefix, data] of prefixMap.entries()) {
-      if (!data.hasMeta && data.oldestUpload < cutoffTime) {
-        orphans.push(prefix);
-      }
-    }
-    return orphans;
+    return files;
   }
 }
 

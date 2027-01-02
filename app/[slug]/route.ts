@@ -56,6 +56,23 @@ export async function GET(
   { params }: { params: Promise<{ slug: string }> }
 ) {
   const { slug } = await params;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const response = await serveShare(request, slug);
+    if (response) return response;
+  }
+  return new Response('This page is being changed. Try again in a moment.', {
+    status: 503,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Retry-After': '1',
+      'X-Robots-Tag': 'noindex, nofollow',
+    },
+  });
+}
+
+/** The answer for a share, or null when it changed while it was being read and has to be read again. */
+async function serveShare(request: Request, slug: string): Promise<Response | null> {
 
   if (!SLUG_REGEX.test(slug)) {
     return new Response('Not Found', {
@@ -113,9 +130,8 @@ export async function GET(
     }
   }
 
-  // Determine standard Cache-Control header:
-  // Pages must revalidate (max-age=0, must-revalidate) because metadata/assets change on PUT.
-  // Only binary assets under immutable filenames are cached with immutable.
+  // A share can be changed in place and keep its URL, so every copy has to be revalidated. Its files
+  // follow the same rule.
   let cacheControl = 'public, max-age=0, must-revalidate';
   if (isProtected) {
     cacheControl = 'private, no-cache';
@@ -137,6 +153,9 @@ export async function GET(
     if (htmlAsset) {
       const response = new Response(htmlAsset.stream);
       const rawHtml = await response.text();
+      // The record let this visitor in. If it has changed since, the document may be one that came with
+      // another password, or with its first one.
+      if ((await storage.getMeta(slug))?.rev !== meta.rev) return null;
       // The page token is handed out here and only here: after the expiry check and the password gate.
       const pageDb = meta.database
         ? { endpoint: `${baseUrl}/api/db/${slug}`, token: issuePageDbToken(meta) }

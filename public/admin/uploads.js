@@ -1,7 +1,7 @@
 // Sending files to the store, and the fields of the publish form to the server.
 
 import { Problem, api } from './common.js';
-import { assetName, contentTypeOf } from './files.js';
+import { MIN_PASSWORD_LENGTH, assetName, contentTypeOf } from './files.js';
 import { t } from './messages.js';
 
 /**
@@ -51,4 +51,12 @@ const TO_RECORD = {
 export function editedFields(values, shown = {}) {
   const edited = Object.keys(TO_RECORD).filter((field) => values[field] !== shown[field]);
   return Object.fromEntries(edited.map((field) => [field, TO_RECORD[field](values[field])]));
+}
+
+/** What the record gets from the password field: a new one, null to remove it, or nothing when it was left empty. */
+export function passwordChange(typed, remove) {
+  if (remove) return { password: null };
+  if (!typed) return {};
+  if (typed.length < MIN_PASSWORD_LENGTH) throw new Problem(t.errors['password-short']);
+  return { password: typed };
 }

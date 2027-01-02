@@ -229,25 +229,31 @@ async function authorizeGet(request: Request): Promise<Response> {
   if (resolved instanceof Response) return resolved;
   const { client, redirectUri } = resolved;
   const state = params.get('state') ?? undefined;
+  // Anyone can register a client with a redirect of their choice, so until somebody has used the login
+  // page only a client the owner configured is sent a browser. The others get the error shown here.
+  const refuse = (error: string, description: string) =>
+    client.source === 'static'
+      ? redirectError(redirectUri, state, error, description)
+      : html(renderErrorPage('Invalid request', `${description} (${error}).`), 400);
 
   if (params.get('response_type') !== 'code') {
-    return redirectError(redirectUri, state, 'unsupported_response_type', 'Only response_type=code is supported');
+    return refuse('unsupported_response_type', 'Only response_type=code is supported');
   }
   const challenge = params.get('code_challenge');
   if (!challenge || !/^[A-Za-z0-9\-_]{43}$/.test(challenge)) {
-    return redirectError(redirectUri, state, 'invalid_request', 'A PKCE code_challenge (S256) is required');
+    return refuse('invalid_request', 'A PKCE code_challenge (S256) is required');
   }
   if ((params.get('code_challenge_method') ?? 'plain') !== 'S256') {
-    return redirectError(redirectUri, state, 'invalid_request', 'code_challenge_method must be S256');
+    return refuse('invalid_request', 'code_challenge_method must be S256');
   }
   const resource = params.get('resource');
   if (resource && resource !== getResourceUrl()) {
-    return redirectError(redirectUri, state, 'invalid_target', `Unknown resource; this server is ${getResourceUrl()}`);
+    return refuse('invalid_target', `Unknown resource; this server is ${getResourceUrl()}`);
   }
   const requestedScopes = (params.get('scope') ?? '').split(/\s+/).filter(Boolean);
   const unknown = requestedScopes.find((s) => !ALL_SCOPES.includes(s));
   if (unknown) {
-    return redirectError(redirectUri, state, 'invalid_scope', `Unknown scope "${unknown}"`);
+    return refuse('invalid_scope', `Unknown scope "${unknown}"`);
   }
   const scope = requestedScopes.length > 0 ? Array.from(new Set(requestedScopes)) : ALL_SCOPES;
 
@@ -289,6 +295,11 @@ async function authorizePost(request: Request): Promise<Response> {
   }
 
   if (String(form.get('decision')) !== 'allow') {
+    // Anyone can get a signed request for a client of their own and send it from another site. Only
+    // the button of the login page sends the browser on to the client.
+    if (request.headers.get('origin') !== new URL(getIssuer()).origin) {
+      return html(renderErrorPage('Cancelled', 'No access was given. You can close this page.'), 200);
+    }
     return redirectError(pending.redirect_uri, pending.state, 'access_denied', 'The resource owner denied the request');
   }
 
@@ -365,8 +376,14 @@ function readClientCredentials(request: Request, params: URLSearchParams): Clien
     }
     const colon = decoded.indexOf(':');
     if (colon < 0) return oauthError('invalid_client', 'Malformed Authorization header', 401);
-    const clientId = decodeURIComponent(decoded.slice(0, colon));
-    const secret = decodeURIComponent(decoded.slice(colon + 1));
+    let clientId: string;
+    let secret: string;
+    try {
+      clientId = decodeURIComponent(decoded.slice(0, colon));
+      secret = decodeURIComponent(decoded.slice(colon + 1));
+    } catch {
+      return oauthError('invalid_client', 'Malformed Authorization header', 401);
+    }
     const bodyClientId = params.get('client_id');
     if (bodyClientId && bodyClientId !== clientId) {
       return oauthError('invalid_request', 'client_id in the body does not match the Authorization header');

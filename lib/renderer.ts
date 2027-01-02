@@ -300,6 +300,7 @@ footer {
 function renderAssetBody(
   asset: ShareAsset,
   assetUrl: string,
+  folderUrl: string,
   inlineText?: string,
   onlyAsset = false,
 ): string {
@@ -307,7 +308,7 @@ function renderAssetBody(
 
   if (inlineText !== undefined) {
     const body = isMarkdown(asset.name, asset.contentType)
-      ? `<div class="asset-prose">${renderMarkdown(inlineText)}</div>`
+      ? `<div class="asset-prose">${renderMarkdown(inlineText, folderUrl)}</div>`
       : `<pre class="asset-code">${escapeHtml(inlineText)}</pre>`;
     return `
       ${body}
@@ -420,13 +421,16 @@ export function renderSharePage(
   const assetCards = meta.assets
     .map((asset) => {
       const assetUrl = `${baseUrl}/${encodeURIComponent(meta.slug)}/${encodeURIComponent(asset.name.toWellFormed())}`;
+      // What a note links to is next to it: `<slug>/<the note's folder>/`.
+      const folders = asset.name.toWellFormed().split('/').slice(0, -1);
+      const folderUrl = [baseUrl, ...[meta.slug, ...folders].map(encodeURIComponent), ''].join('/');
       return `
     <article class="asset-card">
       <div class="asset-header">
         <h2 class="asset-title">${escapeHtml(asset.originalName || asset.name)}</h2>
         <span class="asset-meta">${formatFileSize(asset.sizeBytes)}</span>
       </div>
-      ${renderAssetBody(asset, assetUrl, inlineText[asset.name], meta.assets.length === 1)}
+      ${renderAssetBody(asset, assetUrl, folderUrl, inlineText[asset.name], meta.assets.length === 1)}
     </article>
       `;
     })
@@ -515,28 +519,95 @@ export type UploadedHtmlOptions = {
   pageDb?: { endpoint: string; token: string };
 };
 
+/**
+ * Past the whitespace, the comments, the XML declaration and the doctype found from `from` on, which
+ * is all that can come before <html> and <head> without the parser making them up. A comment that is
+ * never closed takes the rest of the document, as it does in a browser.
+ */
+function skipToTag(html: string, from: number): number {
+  const skipped = /\s+|<!---?>|<!--[\s\S]*?(?:--!?>|$)|<[!?][^>]*>/y;
+  let at = from;
+  for (skipped.lastIndex = at; skipped.test(html); skipped.lastIndex = at) at = skipped.lastIndex;
+  return at;
+}
+
+/**
+ * The end of the `name` tag that opens at `at`, or -1 if there is none. Only the quotes around an
+ * attribute's value hide a ">", and those come right after its "=".
+ */
+function tagEnd(html: string, at: number, name: string): number {
+  const open = html.slice(at, at + name.length + 2).toLowerCase();
+  if (!open.startsWith(`<${name}`) || !/[\s/>]$/.test(open)) return -1;
+  let quote = '';
+  let last = '';
+  for (let i = at + name.length + 1; i < html.length; i++) {
+    const c = html[i];
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === '>') {
+      return i + 1;
+    } else if ((c === '"' || c === "'") && last === '=') {
+      quote = c;
+    }
+    if (!/\s/.test(c)) last = c;
+  }
+  return -1;
+}
+
+/**
+ * What the <meta> tags of a document are for, as `name=robots` or `property=og:title`, in lower case.
+ * The document is gone over once: a tag that never ends takes everything after it.
+ */
+function metaKeys(html: string): Set<string> {
+  const keys = new Set<string>();
+  const opening = /<meta(?=[\s/>])/gi;
+  for (let found = opening.exec(html); found; found = opening.exec(html)) {
+    const end = tagEnd(html, found.index, 'meta');
+    if (end === -1) break;
+    // Every quoted value is matched, so that what one says is not taken for an attribute.
+    for (const [, key, value] of html.slice(found.index, end).matchAll(/(?:(?<=[\s"'/])(name|property)\s*)?=\s*("[^"]*"|'[^']*')/gi)) {
+      if (key) keys.add(`${key}=${value.slice(1, -1)}`.toLowerCase());
+    }
+    opening.lastIndex = end;
+  }
+  return keys;
+}
+
 export function injectUploadedHtml(rawHtml: string, meta: ShareMeta, options: UploadedHtmlOptions = {}): string {
   let html = rawHtml;
 
+  // Where the parser expects <html>: after the doctype, which has to stay first.
+  const htmlAt = skipToTag(html, 0);
+  let afterHtml = tagEnd(html, htmlAt, 'html');
+
   // Ensure <html lang="...">
-  if (!/<html\b[^>]*\blang=/i.test(html)) {
-    html = html.replace(/<html\b/i, `<html lang="${escapeHtml(meta.lang || 'en')}"`);
+  if (afterHtml !== -1) {
+    const nameEnd = htmlAt + '<html'.length;
+    if (!/[\s"'/]lang\s*=/i.test(html.slice(nameEnd, afterHtml).replace(/"[^"]*"|'[^']*'/g, '""'))) {
+      const lang = ` lang="${escapeHtml(meta.lang || 'en')}"`;
+      html = html.slice(0, nameEnd) + lang + html.slice(nameEnd);
+      afterHtml += lang.length;
+    }
   }
 
-  // Ensure <head>
-  if (!/<head\b/i.test(html)) {
-    html = `<head></head>${html}`;
+  // Ensure <head>. One further down is not the head: the parser has already made its own by then.
+  const headAt = skipToTag(html, Math.max(htmlAt, afterHtml));
+  let insideHead = tagEnd(html, headAt, 'head');
+  if (insideHead === -1) {
+    html = `${html.slice(0, headAt)}<head></head>${html.slice(headAt)}`;
+    insideHead = headAt + '<head>'.length;
   }
 
   const headInjections: string[] = [];
+  const metas = metaKeys(html);
 
   // Robots meta
-  if (!/<meta\b[^>]*name=["']robots["']/i.test(html)) {
+  if (!metas.has('name=robots')) {
     headInjections.push('<meta name="robots" content="noindex,nofollow">');
   }
 
   // Viewport
-  if (!/<meta\b[^>]*name=["']viewport["']/i.test(html)) {
+  if (!metas.has('name=viewport')) {
     headInjections.push('<meta name="viewport" content="width=device-width, initial-scale=1.0">');
   }
 
@@ -546,18 +617,18 @@ export function injectUploadedHtml(rawHtml: string, meta: ShareMeta, options: Up
   }
 
   // Description
-  if (meta.description && !/<meta\b[^>]*name=["']description["']/i.test(html)) {
+  if (meta.description && !metas.has('name=description')) {
     headInjections.push(`<meta name="description" content="${escapeHtml(meta.description)}">`);
   }
 
   // Open Graph
-  if (!/<meta\b[^>]*property=["']og:title["']/i.test(html)) {
+  if (!metas.has('property=og:title')) {
     headInjections.push(`<meta property="og:title" content="${escapeHtml(meta.title)}">`);
   }
-  if (meta.description && !/<meta\b[^>]*property=["']og:description["']/i.test(html)) {
+  if (meta.description && !metas.has('property=og:description')) {
     headInjections.push(`<meta property="og:description" content="${escapeHtml(meta.description)}">`);
   }
-  if (!/<meta\b[^>]*property=["']og:type["']/i.test(html)) {
+  if (!metas.has('property=og:type')) {
     headInjections.push('<meta property="og:type" content="website">');
   }
 
@@ -567,7 +638,7 @@ export function injectUploadedHtml(rawHtml: string, meta: ShareMeta, options: Up
   }
 
   if (headInjections.length > 0) {
-    html = html.replace(/<head\b[^>]*>/i, (match) => `${match}\n  ${headInjections.join('\n  ')}`);
+    html = `${html.slice(0, insideHead)}\n  ${headInjections.join('\n  ')}${html.slice(insideHead)}`;
   }
 
   return html;

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SignJWT } from 'jose';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 
 process.env.SHARE_API_TOKEN = 'secret-test-token-xyz789';
 process.env.SHARE_COOKIE_SECRET = 'cookie-secret-test-abc123';
@@ -18,7 +19,7 @@ import { MemoryStorage, MetaConflictError, setStorageForTesting } from '../lib/s
 import { closeMcpHandlerForTesting, serveMcp } from '../lib/mcp/server.ts';
 import { GET as handleViewShare } from '../app/[slug]/route.ts';
 import { POST as handleUnlockShare } from '../app/[slug]/unlock/route.ts';
-import { createShare } from '../lib/shares.ts';
+import { contentVersion, createShare, removeAsset, replaceShare } from '../lib/shares.ts';
 import { verifyPassword } from '../lib/auth.ts';
 import { toolCallLimiter } from '../lib/mcp/ratelimit.ts';
 import { signAccessToken } from '../lib/oauth/tokens.ts';
@@ -164,6 +165,7 @@ test('tools/list advertises the twelve tools with least-common-denominator schem
   assert.equal(byName.update_file.annotations.destructiveHint, true);
   assert.equal(byName.update_file.annotations.idempotentHint, true);
   assert.equal(byName.upload_file.annotations.destructiveHint, false);
+  assert.equal(byName.create_upload_url.annotations.destructiveHint, true, 'its URL can replace a file');
   assert.equal(byName.publish_page.annotations.destructiveHint, false);
   assert.equal(byName.update_page.annotations.destructiveHint, true);
   assert.equal(byName.update_page.annotations.idempotentHint, true);
@@ -460,6 +462,84 @@ test('an upload that cannot be recorded takes its bytes with it', async () => {
   await client.close();
   assert.equal(result.isError, true);
   assert.equal(await storage.getAsset('nueva', 'a.txt'), null);
+});
+
+test('a file left unpublished long ago is not in the way of a new one', async () => {
+  const contents = async (storage) => new Response((await storage.getAsset('docs', 'a.txt')).stream).text();
+  for (const existing of [true, false]) {
+    for (const renews of [true, false]) {
+      for (const content of ['the same', 'others']) {
+        const label = `${existing} ${renews} ${content}`;
+        const storage = fresh();
+        if (existing) {
+          await storage.putAsset('docs', 'z.txt', 'z', 'text/plain');
+          await createShare(storage, 'docs', { title: 'D', lang: 'es', kind: 'generated', assets: [{ name: 'z.txt', contentType: 'text/plain' }] });
+        }
+        const abandon = async () => {
+          await storage.putAsset('docs', 'a.txt', 'the same', 'text/plain');
+          storage.blobs.get('docs/a.txt').uploadedAt = new Date(Date.now() - 48 * 60 * 60 * 1000);
+        };
+        // What the presigned URL with "overwrite" does, in a store that may keep the date for the same bytes.
+        const overwrite = async () => {
+          const before = storage.blobs.get('docs/a.txt');
+          await storage.putAsset('docs', 'a.txt', content, 'text/plain');
+          if (!renews && before && content === 'the same') storage.blobs.get('docs/a.txt').uploadedAt = before.uploadedAt;
+        };
+        const client = await connect(STATIC_TOKEN);
+        const call = (name, args) => client.callTool({ name, arguments: args });
+
+        await abandon();
+        const uploaded = await call('upload_file', { prefix: 'docs', filename: 'a.txt', content, encoding: 'text' });
+        assert.ok(!uploaded.isError, `${label}: ${uploaded.content[0].text}`);
+        assert.equal(await contents(storage), content);
+        assert.ok((await storage.getMeta('docs')).assets.some((a) => a.name === 'a.txt'), label);
+
+        await removeAsset(storage, 'docs', 'a.txt');
+        await abandon();
+        const late = await call('complete_upload', { path: 'docs/a.txt' });
+        assert.match(late.content[0].text, /deleted: upload it again/);
+        await abandon();
+        await overwrite();
+        let completed = await call('complete_upload', { path: 'docs/a.txt' });
+        if (completed.isError) {
+          assert.match(completed.content[0].text, /deleted: upload it again/);
+          await overwrite();
+          completed = await call('complete_upload', { path: 'docs/a.txt' });
+        }
+        await client.close();
+        assert.ok(!completed.isError, `${label}: ${completed.content[0].text}`);
+        assert.equal(await contents(storage), content);
+      }
+    }
+  }
+});
+
+test('upload_file publishes again a name whose old file is still being deleted', async () => {
+  const removals = [
+    (storage) => removeAsset(storage, 'docs', 'b.txt'),
+    (storage) => replaceShare(storage, 'docs', { title: 'D', lang: 'es', kind: 'generated', assets: [{ name: 'a.txt', contentType: 'text/plain' }] }),
+  ];
+  for (const remove of removals) {
+    for (const content of ['the same', 'others']) {
+      const storage = fresh();
+      for (const [name, bytes] of [['a.txt', 'a'], ['b.txt', 'the same']]) await storage.putAsset('docs', name, bytes, 'text/plain');
+      await createShare(storage, 'docs', { title: 'D', lang: 'es', kind: 'generated', assets: ['a.txt', 'b.txt'].map((name) => ({ name, contentType: 'text/plain' })) });
+      storage.blobs.get('docs/b.txt').uploadedAt = new Date(Date.now() - 48 * 60 * 60 * 1000);
+      const client = await connect(STATIC_TOKEN);
+      const { saveMeta } = storage;
+      storage.saveMeta = async (...args) => {
+        storage.saveMeta = saveMeta;
+        const saved = await saveMeta.apply(storage, args);
+        const uploaded = await client.callTool({ name: 'upload_file', arguments: { prefix: 'docs', filename: 'b.txt', content, encoding: 'text' } });
+        assert.ok(!uploaded.isError, uploaded.content[0].text);
+        return saved;
+      };
+      await remove(storage);
+      await client.close();
+      assert.equal((await storage.getMeta('docs')).assets.length, 2);
+      assert.equal(new TextDecoder().decode(storage.blobs.get('docs/b.txt')?.data), content);
+    }
+  }
 });
 
 test('an upload with an unusable content type stores nothing', async () => {
@@ -1308,4 +1388,91 @@ test('an OAuth token carries exactly the scopes it was granted', async () => {
   assert.equal(update.isError, true);
   assert.match(update.content[0].text, /files:write/);
   await client.close();
+});
+
+test('update_page changes only what it was given, and only a page', async () => {
+  const storage = fresh();
+  const client = await connect(await ownerToken());
+  const page = (title) => ({ title, lang: 'es', kind: 'uploaded', html: '<p>v1</p>' });
+  // `meanwhile` runs after the tool has looked at the page and before it replaces it.
+  const updateDuring = async (args, meanwhile) => {
+    const { headAsset } = storage;
+    storage.headAsset = async (...of) => {
+      storage.headAsset = headAsset;
+      await meanwhile();
+      return headAsset.apply(storage, of);
+    };
+    return client.callTool({ name: 'update_page', arguments: args });
+  };
+
+  await createShare(storage, 'plan', page('Before'));
+  const renamed = await updateDuring({ prefix: 'plan', html: '<p>v2</p>' }, () => replaceShare(storage, 'plan', { ...page('Renamed meanwhile'), description: 'new' }));
+  assert.ok(!renamed.isError, JSON.stringify(renamed));
+  const meta = await storage.getMeta('plan');
+  assert.deepEqual([meta.title, meta.description], ['Renamed meanwhile', 'new']);
+
+  const refused = await updateDuring({ prefix: 'plan', html: '<p>v3</p>' }, async () => {
+    await storage.putAsset('plan', 'a.txt', 'a', 'text/plain');
+    await replaceShare(storage, 'plan', { title: 'Folder', lang: 'es', kind: 'generated', assets: [{ name: 'a.txt', contentType: 'text/plain' }] });
+  });
+  assert.equal(refused.isError, true);
+  assert.equal((await storage.getMeta('plan')).kind, 'generated');
+  assert.ok(storage.blobs.has('plan/a.txt'));
+});
+
+test('the curl example passes any name as it is', async () => {
+  fresh();
+  const client = await connect(await ownerToken());
+  const filename = "l'été $(echo x) `y` \"z\".txt";
+  const content_type = `text/plain; a="it's $(echo x)"`;
+  const { structuredContent: out } = await client.callTool({ name: 'create_upload_url', arguments: { prefix: 'docs', filename, content_type, size_bytes: 1 } });
+  // A function in the place of curl prints the arguments the shell gives it.
+  const printed = execFileSync('sh', ['-c', `curl() { printf '%s\\n' "$@"; }; ${out.curl_example}`], { encoding: 'utf8' });
+  assert.deepEqual(printed.split('\n').slice(0, -1), ['-f', '-X', 'PUT', '-H', `Content-Type: ${content_type}`, '--data-binary', `@${filename}`, out.upload_url]);
+});
+
+test('a reserved name is refused before anything is stored, and the tools say which ones are', async () => {
+  const storage = fresh();
+  const client = await connect(await ownerToken());
+  const puts = [];
+  const { putAsset } = storage;
+  storage.putAsset = (...args) => (puts.push(args[0]), putAsset.apply(storage, args));
+  const file = { content: 'x', encoding: 'text' };
+  for (const args of [{ prefix: 'orphans', filename: 'a.txt' }, { prefix: 'docs', filename: 'unlock' }]) {
+    const refused = await client.callTool({ name: 'upload_file', arguments: { ...args, ...file } });
+    assert.equal(refused.isError, true, JSON.stringify(args));
+  }
+  assert.deepEqual(puts, []);
+
+  const all = '"admin", "api", "mcp", "oauth" and "orphans" are reserved';
+  for (const [name, args] of [['upload_file', { prefix: 'admin', filename: 'a.txt', ...file }], ['upload_file', { prefix: 'orphans', filename: 'a.txt', ...file }], ['publish_page', { prefix: 'admin', html: '<p>x</p>', title: 'T' }]]) {
+    const refused = await client.callTool({ name, arguments: args });
+    assert.ok(refused.content[0].text.includes(all), refused.content[0].text);
+  }
+  const { tools } = await client.listTools();
+  assert.ok(tools.find((t) => t.name === 'publish_page').inputSchema.properties.prefix.description.includes(all));
+
+  // A share already called that still takes files.
+  await seedFolder(storage, 'orphans', [['a.txt', 'a', 'text/plain']]);
+  assert.ok(!(await client.callTool({ name: 'upload_file', arguments: { prefix: 'orphans', filename: 'b.txt', ...file } })).isError);
+});
+
+test('update_file returns the version of what it wrote, also when another write came right after', async () => {
+  const storage = fresh();
+  const client = await connect(await ownerToken());
+  await seedFolder(storage, 'docs', [['a.txt', 'a', 'text/plain']]);
+  const update = (content, version) => client.callTool({ name: 'update_file', arguments: { path: 'docs/a.txt', content, encoding: 'text', ...(version ? { version } : {}) } });
+  const { putAsset } = storage;
+  let mine;
+  storage.putAsset = async (...args) => {
+    storage.putAsset = putAsset;
+    mine = await putAsset.apply(storage, args);
+    assert.ok(!(await update('theirs')).isError);
+    return mine;
+  };
+  const { structuredContent } = await update('mine');
+  assert.equal(structuredContent.version, contentVersion(mine.etag));
+  const chained = await update('mine again', structuredContent.version);
+  assert.equal(chained.isError, true, 'so the next edit does not write over the other one unseen');
+  assert.equal(new TextDecoder().decode(storage.blobs.get('docs/a.txt').data), 'theirs');
 });

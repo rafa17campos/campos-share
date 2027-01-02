@@ -150,6 +150,81 @@ test('injectUploadedHtml injects missing required tags', () => {
   assert.ok(result.includes('<meta property="og:title" content="Uploaded title">'));
 });
 
+test('a page without a <head> gets one after its doctype', () => {
+  const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  for (const [raw, start] of [
+    ['<!DOCTYPE html><html><body>x</body></html>', '<!DOCTYPE html><html lang="es"><head>'],
+    ['\ufeff\n<!-- a --><!doctype html>\n<!-- b -->\n<HTML lang="en" class="c"><body>x', '\ufeff\n<!-- a --><!doctype html>\n<!-- b -->\n<HTML lang="en" class="c"><head>'],
+    ['<!DOCTYPE html>\n<p>x</p>', '<!DOCTYPE html>\n<head>'],
+    ['<p>x</p>', '<head>'],
+  ]) {
+    const result = injectUploadedHtml(raw, meta);
+    assert.ok(result.startsWith(start), result.slice(0, 120));
+    assert.ok(result.includes('<title>T</title>'));
+    assert.equal(result.match(/<head>/g).length, 1);
+  }
+});
+
+test('what a page needs goes inside its head, whatever its tags carry', () => {
+  const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  for (const [raw, start] of [
+    // A ">" inside a quoted attribute does not end the tag.
+    ['<!DOCTYPE html><html data-a="x>y"><body>x', '<!DOCTYPE html><html lang="es" data-a="x>y"><head>'],
+    [`<html class='[&>p]:m-0' lang=en><head class="a>b"><meta charset=utf-8></head>`, `<html class='[&>p]:m-0' lang=en><head class="a>b">\n`],
+    ['<html data-b = "x>y" ><body>x', '<html lang="es" data-b = "x>y" ><head>'],
+    // Nor does a quote that opens no value hide one.
+    [`<html data-a=it's><body>x`, `<html lang="es" data-a=it's><head>`],
+    // `lang` inside another name or value is not the language.
+    ['<html data-lang="x" title=" lang=y"><body>x', '<html lang="es" data-lang="x" title=" lang=y"><head>'],
+    ['<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">\n<html xmlns="http://www.w3.org/1999/xhtml"><head>x', '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">\n<html lang="es" xmlns="http://www.w3.org/1999/xhtml"><head>\n'],
+    // Neither a comment nor a tag that starts alike is one of them.
+    ['<!-- <html><head> --><!doctype html><header>x</header>', '<!-- <html><head> --><!doctype html><head>'],
+    ['<!--[if lt IE 9]><html class="ie"><![endif]--><!--[if gt IE 8]><!--><html><!--<![endif]--><head>x', '<!--[if lt IE 9]><html class="ie"><![endif]--><!--[if gt IE 8]><!--><html lang="es"><!--<![endif]--><head>\n'],
+    ['<!doctype html><p>a</p><script>"<head>"</script>', '<!doctype html><head>'],
+    ['<html data-a="never closed', '<head>'],
+    ['<!-- closed the other way --!><html><head>x', '<!-- closed the other way --!><html lang="es"><head>\n'],
+  ]) {
+    const result = injectUploadedHtml(raw, meta);
+    assert.ok(result.startsWith(start), `${raw}\n${result.slice(0, 260)}`);
+    assert.ok(result.slice(start.length - 1).trimStart().startsWith(start.endsWith('\n') ? '<meta name="robots"' : '>\n  <meta name="robots"'), result.slice(0, 260));
+    assert.equal(result.match(/<title>T<\/title>/g).length, 1);
+  }
+});
+
+test('a page keeps the meta tags it has, however they are written', () => {
+  const meta = { slug: 'p', title: 'T', description: 'D', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  const count = (head, tag) => injectUploadedHtml(`<html><head>${head}</head>`, meta).split(tag).length - 1;
+  for (const [key, value] of [['name', 'robots'], ['name', 'viewport'], ['name', 'description'], ['property', 'og:title'], ['property', 'og:description'], ['property', 'og:type']]) {
+    const added = `<meta ${key}="${value}" content=`;
+    assert.equal(count('', added), 1, value);
+    for (const own of [
+      `<meta content="a > b" ${key}='${value}'>`,
+      `<meta content='a < b'${key}="${value}"/>`,
+      `<META\n content="<meta " ${key.toUpperCase()} = "${value.toUpperCase()}">`,
+      `<meta charset=utf-8><meta content=x ${key}="${value}">`,
+    ]) assert.equal(count(own, added), 0, own);
+    // Saying it is not being it.
+    for (const other of [`<meta content="${key}='${value}'">`, `<meta content=" ${key}='${value}'">`, `<meta data-${key}="${value}">`, `<metadata ${key}="${value}">`]) assert.equal(count(other, added), 1, other);
+  }
+});
+
+test('a page made to be slow to scan is not', () => {
+  const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  const n = 200_000;
+  for (const raw of ['<!--'.repeat(n), '<!--x>'.repeat(n), '<!---->'.repeat(n), '<html '.repeat(n), `<html ${'a="'.repeat(n)}`, `<html ${`a='"' `.repeat(n)}`, '<html>' + '<head '.repeat(n), ' '.repeat(n) + '<'.repeat(n),
+    '<meta '.repeat(n), '<meta name='.repeat(n), `<meta ${'name '.repeat(n)}`, `<meta ${'name='.repeat(n)}>`, `<meta ${`name='"' `.repeat(n)}>`, `<meta ${'a="'.repeat(n)}`, `<meta name${' '.repeat(n)}>`, '<meta name="x">'.repeat(n), '<title'.repeat(n), '<!x'.repeat(n), `<html ${'lang '.repeat(n)}>`]) {
+    const started = performance.now();
+    injectUploadedHtml(raw, meta);
+    assert.ok(performance.now() - started < 1000, raw.slice(0, 12));
+  }
+});
+
+test('a comment never closed is the rest of the page', () => {
+  const meta = { slug: 'p', title: 'T', lang: 'es', createdAt: '2026-09-14T18:20:00Z', kind: 'uploaded', assets: [] };
+  const raw = '<!doctype html><!-- a > <html><head>x';
+  assert.ok(injectUploadedHtml(raw, meta).startsWith(`${raw}<head>`));
+});
+
 test('renderPasswordPrompt renders accessible form with action to slug unlock', () => {
   const html = renderPasswordPrompt('mi-viaje', false);
   assert.ok(html.includes('action="/mi-viaje/unlock"'));

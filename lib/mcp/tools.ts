@@ -12,7 +12,7 @@
 import crypto from 'node:crypto';
 import type { AuthInfo, CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { ASSET_NAME_RULE, rejectContentType } from '../shareInput.ts';
+import { ASSET_NAME_RULE, MIN_PASSWORD_LENGTH, dropAbandoned, rejectContentType } from '../shareInput.ts';
 import { AssetConflictError, type ShareMeta, type StorageProvider } from '../storage.ts';
 import {
   appendAssets,
@@ -27,6 +27,8 @@ import {
   issueUploadUrls,
   listShares,
   PAGE_ASSET_NAME,
+  RESERVED_SLUGS_TEXT,
+  rejectReservedName,
   removeAsset,
   replaceAssetContent,
   replaceShare,
@@ -166,8 +168,6 @@ function readHtml(html: string): string | CallToolResult {
   return html;
 }
 
-const MIN_PAGE_PASSWORD_LENGTH = 8;
-
 /** The expiry a page tool was given, trimmed, with "" meaning none; or the tool error explaining why it cannot be used. */
 function readExpiresArg(raw: string | undefined, emptyMeans: string): string | undefined | CallToolResult {
   if (raw === undefined) return undefined;
@@ -189,8 +189,8 @@ function readPasswordArg(raw: string | undefined, emptyMeans: string): string | 
   if (raw.trim() !== raw) {
     return fail(`"password" starts or ends with whitespace, which a visitor would not type. Send it without it, or ${emptyMeans}.`);
   }
-  if (raw.length < MIN_PAGE_PASSWORD_LENGTH) {
-    return fail(`"password" is shorter than ${MIN_PAGE_PASSWORD_LENGTH} characters. Send a longer one, or ${emptyMeans}.`);
+  if (raw.length < MIN_PASSWORD_LENGTH) {
+    return fail(`"password" is shorter than ${MIN_PASSWORD_LENGTH} characters. Send a longer one, or ${emptyMeans}.`);
   }
   return raw;
 }
@@ -212,6 +212,11 @@ function checkFilename(filename: string): CallToolResult | null {
   return null;
 }
 
+/** One argument of a shell command, whatever it contains. */
+function shellQuote(text: string): string {
+  return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
 /** A slug derived from a file name plus a short random tail, so two uploads never collide. */
 export function slugFromFilename(filename: string): string {
   const bare = (filename.split('/').pop() ?? filename).replace(/\.[^.]+$/, '');
@@ -230,7 +235,7 @@ export function slugFromFilename(filename: string): string {
 async function chooseSlug(storage: StorageProvider, prefix: string | undefined, filename: string) {
   if (prefix !== undefined && prefix !== '') {
     if (!isValidSlug(prefix)) {
-      return fail(`"${prefix}" is not a valid prefix: lowercase letters, digits and single hyphens only ("admin", "api", "mcp" and "oauth" are reserved).`);
+      return fail(`"${prefix}" is not a valid prefix: lowercase letters, digits and single hyphens only (${RESERVED_SLUGS_TEXT}).`);
     }
     return prefix;
   }
@@ -365,6 +370,8 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
       if (typeof slug !== 'string') return slug;
 
       const existing = await storage.getMeta(slug);
+      const reserved = rejectReservedName(slug, [{ name: args.filename }], existing);
+      if (reserved) return failRejection(reserved);
       if (existing) {
         if (existing.kind !== 'generated') {
           return fail(
@@ -376,6 +383,8 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         }
       }
 
+      // No record names this file, so a day-old one is a leftover, which would only be in the way.
+      await dropAbandoned(storage, slug, args.filename);
       let etag: string;
       try {
         ({ etag } = await storage.putAsset(slug, args.filename, bytes, contentType, { ifAbsent: true }));
@@ -496,7 +505,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         previous_size_bytes: current.sizeBytes,
         content_type: contentType,
         updated_at: stored?.updatedAt ?? new Date().toISOString(),
-        version: stored?.etag ? contentVersion(stored.etag) : '',
+        version: result.fileVersion ?? '',
       };
       return ok(
         `Updated ${structured.path}: ${formatBytes(current.sizeBytes)} -> ${formatBytes(bytes.length)}, ${contentType}, version ${structured.version}. The URL is unchanged: ${structured.url}`,
@@ -546,7 +555,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
           curl_example: z.string().describe('A ready-to-run curl command for the upload.'),
         })
       ),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async (args, ctx) => {
       const denied = requireScope(ctx as ToolContext, SCOPE_WRITE);
@@ -580,7 +589,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
         filename: args.filename,
         url: assetUrl(slug, args.filename),
         page_url: shareUrl(slug),
-        curl_example: `curl -f -X PUT -H 'Content-Type: ${args.content_type}' --data-binary @'${args.filename}' '${token.uploadUrl}'`,
+        curl_example: `curl -f -X PUT -H ${shellQuote(`Content-Type: ${args.content_type}`)} --data-binary ${shellQuote(`@${args.filename}`)} ${shellQuote(token.uploadUrl)}`,
       };
       return ok(
         `Upload URL ready for ${structured.path} (expires ${structured.expires_at}).\n` +
@@ -718,7 +727,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             .string()
             .min(1)
             .max(80)
-            .describe('Name the page is published under, which is also its path on the site: lowercase letters, digits and single hyphens ("admin", "api", "mcp" and "oauth" are reserved).'),
+            .describe(`Name the page is published under, which is also its path on the site: lowercase letters, digits and single hyphens (${RESERVED_SLUGS_TEXT}).`),
           html: z.string().describe('The complete HTML document, as UTF-8 text.'),
           title: z.string().min(1).max(200).describe('Title of the page, used for <title> and og:title when the document has none.'),
           description: z
@@ -736,7 +745,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             .max(200)
             .optional()
             .describe(
-              `Password visitors must enter to open the page, at least ${MIN_PAGE_PASSWORD_LENGTH} characters with no leading or ` +
+              `Password visitors must enter to open the page, at least ${MIN_PASSWORD_LENGTH} characters with no leading or ` +
                 'trailing whitespace. Omit it, or send an empty string, for a page anyone with the URL can open.'
             ),
           expires_at: z
@@ -779,7 +788,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
 
       const prefix = args.prefix.trim().replace(/^\/+|\/+$/g, '');
       if (!isValidSlug(prefix)) {
-        return fail(`"${prefix}" is not a valid page name: lowercase letters, digits and single hyphens only ("admin", "api", "mcp" and "oauth" are reserved).`);
+        return fail(`"${prefix}" is not a valid page name: lowercase letters, digits and single hyphens only (${RESERVED_SLUGS_TEXT}).`);
       }
       const html = readHtml(args.html);
       if (typeof html !== 'string') return html;
@@ -863,7 +872,7 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
             .max(200)
             .optional()
             .describe(
-              `New password visitors must enter to open the page, at least ${MIN_PAGE_PASSWORD_LENGTH} characters with no ` +
+              `New password visitors must enter to open the page, at least ${MIN_PASSWORD_LENGTH} characters with no ` +
                 'leading or trailing whitespace; an empty string removes the password. Defaults to the ' +
                 'one the page already has.'
             ),
@@ -927,15 +936,14 @@ export function registerShareTools(server: McpServer, deps: ToolDeps): void {
 
       const before = await storage.headAsset(prefix, PAGE_ASSET_NAME);
       const result = await replaceShare(storage, prefix, {
-        title: args.title?.trim() || meta.title,
-        description: args.description?.trim() ?? meta.description,
-        lang: args.lang?.trim() || meta.lang,
-        kind: 'uploaded',
+        ...(args.title?.trim() ? { title: args.title.trim() } : {}),
+        ...(args.description !== undefined ? { description: args.description.trim() } : {}),
+        ...(args.lang?.trim() ? { lang: args.lang.trim() } : {}),
         html,
         ...(expiresAt !== undefined ? { expiresAt } : {}),
         ...(password !== undefined ? { password } : {}),
         ...(args.database !== undefined ? { database: args.database } : {}),
-      }, { ifVersion: args.version?.trim() || undefined });
+      }, { asPagePatch: true, ifVersion: args.version?.trim() || undefined });
       if (isRejection(result)) return failRejection(result);
 
       const size = Buffer.byteLength(html, 'utf8');

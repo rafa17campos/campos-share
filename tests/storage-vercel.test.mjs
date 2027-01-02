@@ -8,21 +8,22 @@ process.env.SHARE_BASE_URL = 'https://share.example.invalid';
 process.env.VERCEL_BLOB_API_URL = 'https://blob-api.test/api/blob';
 process.env.VERCEL_BLOB_RETRIES = '0';
 
-import { AssetConflictError, VercelBlobStorage, MetaConflictError } from '../lib/storage.ts';
-import { appendAssets, createShare } from '../lib/shares.ts';
+import { AssetConflictError, VercelBlobStorage, MetaConflictError, setStorageForTesting } from '../lib/storage.ts';
+import { GET as handleStreamAsset } from '../app/[slug]/[...filename]/route.ts';
+import { appendAssets, createShare, removeAsset, replaceShare, sweepOrphans } from '../lib/shares.ts';
 import { PAGE_DB_ASSET_NAME, listDocuments, writeDocument, deleteDocument } from '../lib/pageDb.ts';
 
 const STORE = 'store123';
 const TOKEN = `vercel_blob_rw_${STORE}_secret`;
 /** What the fake Blob should get wrong next. */
-const faults = { loseNextPutAnswer: false };
+const faults = { loseNextPutAnswer: false, ignoreRange: false };
 
 /**
  * Enough of Vercel Blob to run VercelBlobStorage against: the API (head, put with ifMatch and
  * allowOverwrite) and the private download host behind its CDN, served by a local HTTP server that
- * every SDK request is redirected to. The CDN behaves as the real one did in production: a download
- * above 1 KB comes back with a weak ETag that is not the blob's, whatever the request asks for, and
- * without a usable Content-Length unless identity was asked for. ETags follow content (MD5, as
+ * every SDK request is redirected to. The CDN behaves as the real one does in production: a download
+ * above 1 KB is compressed unless identity was asked for, and then it has no usable Content-Length and
+ * its ETag is the blob's made weak, which no conditional write accepts. ETags follow content (MD5, as
  * S3-style stores do), so repeated bytes repeat the ETag.
  */
 async function fakeBlob() {
@@ -46,7 +47,7 @@ async function fakeBlob() {
       if (pathname === null) {
         // A listing, two blobs per page.
         const from = Number(url.searchParams.get('cursor') ?? 0);
-        const all = [...blobs].filter(([name]) => name.startsWith(url.searchParams.get('prefix') ?? '')).map(([name, blob]) => ({ url: `https://${STORE}.private.blob.vercel-storage.com/${name}`, downloadUrl: '', pathname: name, size: blob.data.length, uploadedAt: new Date().toISOString(), etag: blob.etag }));
+        const all = [...blobs].filter(([name]) => name.startsWith(url.searchParams.get('prefix') ?? '')).map(([name, blob]) => ({ url: `https://${STORE}.private.blob.vercel-storage.com/${name}`, downloadUrl: '', pathname: name, size: blob.data.length, uploadedAt: new Date(blob.uploadedAt).toISOString(), etag: blob.etag }));
         return json(res, 200, { blobs: all.slice(from, from + 2), hasMore: from + 2 < all.length, cursor: String(from + 2) });
       }
       counts.head++;
@@ -60,7 +61,7 @@ async function fakeBlob() {
         contentType: blob.contentType,
         contentDisposition: '',
         cacheControl: '',
-        uploadedAt: new Date().toISOString(),
+        uploadedAt: new Date(blob.uploadedAt).toISOString(),
         etag: blob.etag,
       });
     }
@@ -86,10 +87,12 @@ async function fakeBlob() {
       if (current && req.headers['x-allow-overwrite'] !== '1') {
         return json(res, 400, { error: { code: 'bad_request', message: 'This blob already exists' } });
       }
-      const blob = { data: body, contentType: req.headers['x-content-type'] || 'application/octet-stream', etag: etagOf(body) };
+      const blob = { data: body, contentType: req.headers['x-content-type'] || 'application/octet-stream', etag: etagOf(body), uploadedAt: Date.now() };
       blobs.set(pathname, blob);
       if (faults.loseNextPutAnswer) {
         faults.loseNextPutAnswer = false;
+        // What the SDK's retry is told: the file is no longer the one it was going to replace.
+        if (ifMatch) return json(res, 412, { error: { code: 'precondition_failed', message: 'ETag mismatch' } });
         return json(res, 400, { error: { code: 'bad_request', message: 'This blob already exists' } });
       }
       return json(res, 200, { url: '', downloadUrl: '', pathname, contentType: blob.contentType, contentDisposition: '', etag: blob.etag });
@@ -103,7 +106,20 @@ async function fakeBlob() {
       }
       const big = blob.data.length > 1000;
       const identity = String(req.headers['accept-encoding'] ?? '').includes('identity');
-      const headers = { etag: big ? `W/"cdn-${blob.etag.slice(1, 9)}"` : blob.etag, 'content-type': blob.contentType };
+      const headers = { etag: big && !identity ? `W/${blob.etag}` : blob.etag, 'content-type': blob.contentType };
+      const range = !faults.ignoreRange && req.headers.range?.match(/^bytes=(\d*)-(\d*)$/);
+      if (range) {
+        const total = blob.data.length;
+        const first = range[1] ? Number(range[1]) : Math.max(0, total - Number(range[2]));
+        const last = range[1] && range[2] ? Math.min(Number(range[2]), total - 1) : total - 1;
+        if (first > last) {
+          res.writeHead(416, { 'content-range': `bytes */${total}` });
+          return res.end();
+        }
+        const part = blob.data.subarray(first, last + 1);
+        res.writeHead(206, { ...headers, 'content-length': String(part.length), 'content-range': `bytes ${first}-${last}/${total}` });
+        return res.end(part);
+      }
       if (big && !identity) headers['transfer-encoding'] = 'chunked';
       else headers['content-length'] = String(blob.data.length);
       res.writeHead(200, headers);
@@ -285,4 +301,80 @@ test('an upload URL allows the bare type, which is what the store compares', asy
   const files = [{ name: 'a.txt', contentType: 'text/plain; charset=utf-8', sizeBytes: 1 }];
   const { tokens } = await new VercelBlobStorage(TOKEN).createUploadTokens('docs', files);
   assert.equal(new URL(tokens[0].uploadUrl).searchParams.get('vercel-blob-allowed-content-types'), 'text/plain');
+});
+
+test('a range of a file comes back as that part of it, and a store that ignores it sends it whole', async () => {
+  await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  setStorageForTesting(storage);
+  const body = Buffer.from(Array.from({ length: 3000 }, (_, i) => i % 251));
+  await storage.putAsset('docs', 'clip.mp4', body, 'video/mp4');
+  await storage.saveMeta('docs', { slug: 'docs', title: 'D', lang: 'es', createdAt: new Date().toISOString(), kind: 'generated', assets: [{ name: 'clip.mp4', originalName: 'clip.mp4', contentType: 'video/mp4', sizeBytes: 3000 }] });
+  const ask = async (range, headers) => {
+    const res = await handleStreamAsset(new Request('https://share.example.invalid/docs/clip.mp4', { headers: { range, ...headers } }), { params: Promise.resolve({ slug: 'docs', filename: ['clip.mp4'] }) });
+    return [res.status, res.headers.get('content-range'), res.headers.get('content-length'), Buffer.from(await res.arrayBuffer())];
+  };
+  assert.deepEqual(await ask('bytes=1000-1999'), [206, 'bytes 1000-1999/3000', '1000', body.subarray(1000, 2000)]);
+  assert.deepEqual(await ask('bytes=-10'), [206, 'bytes 2990-2999/3000', '10', body.subarray(2990)]);
+  assert.deepEqual(await ask('bytes=3000-'), [416, 'bytes */3000', null, Buffer.alloc(0)]);
+  const { etag } = await storage.headAsset('docs', 'clip.mp4');
+  assert.deepEqual(await ask('bytes=1000-1999', { 'if-range': etag }), [206, 'bytes 1000-1999/3000', '1000', body.subarray(1000, 2000)]);
+  for (const other of [`W/${etag}`, '"another"']) assert.deepEqual(await ask('bytes=1000-1999', { 'if-range': other }), [200, null, '3000', body], other);
+  faults.ignoreRange = true;
+  try {
+    assert.deepEqual(await ask('bytes=1000-1999'), [200, null, '3000', body]);
+  } finally {
+    faults.ignoreRange = false;
+  }
+});
+
+test('the sweep reads ages from the listing and deletes only the file it listed', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  const day = 24 * 60 * 60 * 1000;
+  for (const name of ['old.txt', 'named.txt', 'recent.txt', 'again.txt']) await storage.putAsset('docs', name, name, 'text/plain');
+  for (const name of ['a.txt', 'b.txt', 'c.txt']) await storage.putAsset('nadie', name, name, 'text/plain');
+  await storage.saveMeta('docs', { slug: 'docs', title: 'D', lang: 'es', createdAt: new Date().toISOString(), kind: 'generated', assets: [{ name: 'named.txt', originalName: 'named.txt', contentType: 'text/plain', sizeBytes: 9 }] });
+  for (const [path, blob] of fake.blobs) if (path !== 'docs/recent.txt') blob.uploadedAt = Date.now() - 2 * day;
+  const { listFiles } = storage;
+  storage.listFiles = async () => {
+    const files = await listFiles.call(storage);
+    await storage.putAsset('docs', 'again.txt', 'again.txt', 'text/plain'); // the same bytes, so the same ETag
+    return files;
+  };
+  assert.deepEqual(await sweepOrphans(storage), { prefixes: ['nadie'], files: ['docs/old.txt'] });
+  assert.deepEqual([...fake.blobs.keys()].sort(), ['docs/__meta.json', 'docs/again.txt', 'docs/named.txt', 'docs/recent.txt']);
+});
+
+test('a conditional write whose answer got lost is done, not a conflict', async () => {
+  const fake = await useFakeBlob();
+  const storage = new VercelBlobStorage(TOKEN);
+  const file = (name) => ({ name, contentType: 'text/plain' });
+  for (const name of ['a.txt', 'b.txt']) await storage.putAsset('docs', name, name, 'text/plain');
+  await createShare(storage, 'docs', { title: 'D', lang: 'es', kind: 'generated', assets: [file('a.txt')] });
+
+  faults.loseNextPutAnswer = true;
+  const appended = await appendAssets(storage, 'docs', [file('b.txt')]);
+  assert.deepEqual(appended.meta?.assets.map((a) => a.name), ['a.txt', 'b.txt'], JSON.stringify(appended));
+  faults.loseNextPutAnswer = true;
+  const removed = await removeAsset(storage, 'docs', 'b.txt');
+  assert.equal(removed.meta?.assets.length, 1, JSON.stringify(removed));
+  assert.ok(!fake.blobs.has('docs/b.txt'));
+
+  await createShare(storage, 'lista', { title: 'L', lang: 'es', kind: 'uploaded', html: '<p>x</p>', database: true });
+  faults.loseNextPutAnswer = true;
+  assert.equal((await writeDocument(storage, 'lista', 'items', 'add', undefined, 1)).created, true);
+  assert.equal((await listDocuments(storage, 'lista', 'items')).length, 1);
+
+  // The save after one whose answer got lost builds on it: the ETag found then is the record's.
+  const conflicts = fake.counts.conflicts;
+  faults.loseNextPutAnswer = true;
+  const replaced = await replaceShare(storage, 'lista', { title: 'L', lang: 'es', kind: 'uploaded', html: '<p>y</p>', password: 'a new password' });
+  assert.ok(replaced.meta?.passwordHash, JSON.stringify(replaced));
+  assert.equal(fake.counts.conflicts, conflicts);
+
+  // One that somebody else won is still a conflict.
+  const { etag } = await storage.headAsset('docs', 'a.txt');
+  await storage.putAsset('docs', 'a.txt', 'theirs', 'text/plain');
+  await assert.rejects(storage.putAsset('docs', 'a.txt', 'mine', 'text/plain', { ifMatch: etag }), AssetConflictError);
 });
